@@ -6,8 +6,8 @@
 //
 // Each TCP connection must start with HELLO. The broker adds the client's UDP
 // address (TCP remote IP + the HELLO port) as a transport peer and answers
-// HELLO_OK with its data port. A session ends on BYE, on TCP close, or when
-// the broker evicts the subscriber.
+// HELLO_OK with its data port. A session ends on BYE, on TCP close, when the
+// broker evicts the subscriber, or when a new session arrives with the same id.
 //
 // # Delivery
 //
@@ -33,7 +33,6 @@
 // Trie.mu and SubscriberSession.mu are never held together.
 package broker
 
-// TODO(broker): a second session with the same id replaces the first, and the first one's cleanup then deletes it
 // TODO(broker): Deliver does not check that the sender is a publisher
 // TODO(broker): phase 4: Dial each peer as role broker and forward between brokers
 // TODO(report): justify the topic trie over scanning each subscriber's filters

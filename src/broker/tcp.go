@@ -56,18 +56,25 @@ func (b *Broker) HandleClient(conn net.Conn) {
 	}
 }
 
-// HandlePublisher keeps a publisher registered until BYE or the connection closes.
-func (b *Broker) HandlePublisher(conn net.Conn, id string, addr netip.AddrPort) {
-	pub := NewPublisherSession(id, conn, addr)
+// HandlePublisher keeps a publisher registered until BYE or the connection closes; a new session with the same id closes this one.
+func (broker *Broker) HandlePublisher(conn net.Conn, id string, addr netip.AddrPort) {
+	publisher := NewPublisherSession(id, conn, addr)
 
-	b.Mu.Lock()
-	b.PubSessions[id] = pub
-	b.Mu.Unlock()
+	broker.Mu.Lock()
+	replaced := broker.PubSessions[id]
+	broker.PubSessions[id] = publisher
+	broker.Mu.Unlock()
+
+	if replaced != nil {
+		_ = replaced.TCPConn.Close()
+	}
 
 	defer func() {
-		b.Mu.Lock()
-		delete(b.PubSessions, id)
-		b.Mu.Unlock()
+		broker.Mu.Lock()
+		if broker.PubSessions[id] == publisher {
+			delete(broker.PubSessions, id)
+		}
+		broker.Mu.Unlock()
 	}()
 
 	for {
@@ -81,24 +88,31 @@ func (b *Broker) HandlePublisher(conn net.Conn, id string, addr netip.AddrPort) 
 	}
 }
 
-// HandleSubscriber starts the subscriber's sender and applies SUBSCRIBE and UNSUBSCRIBE in arrival order until BYE, close or eviction.
-func (b *Broker) HandleSubscriber(conn net.Conn, id string, addr netip.AddrPort) {
-	sub := NewSubscriberSession(id, conn, addr)
+// HandleSubscriber starts the subscriber's sender and applies SUBSCRIBE and UNSUBSCRIBE in arrival order until BYE, close or eviction; a new session with the same id closes this one.
+func (broker *Broker) HandleSubscriber(conn net.Conn, id string, addr netip.AddrPort) {
+	subscriber := NewSubscriberSession(id, conn, addr)
 
-	b.Mu.Lock()
-	b.Subscribers[id] = sub
-	b.Mu.Unlock()
+	broker.Mu.Lock()
+	replaced := broker.Subscribers[id]
+	broker.Subscribers[id] = subscriber
+	broker.Mu.Unlock()
+
+	if replaced != nil {
+		_ = replaced.Close()
+	}
 
 	defer func() {
-		b.Mu.Lock()
-		delete(b.Subscribers, id)
-		b.Mu.Unlock()
+		broker.Mu.Lock()
+		if broker.Subscribers[id] == subscriber {
+			delete(broker.Subscribers, id)
+		}
+		broker.Mu.Unlock()
 
-		b.Trie.RemoveSubscriber(sub)
-		sub.Close()
+		broker.Trie.RemoveSubscriber(subscriber)
+		subscriber.Close()
 	}()
 
-	go b.SubscriberSender(sub)
+	go broker.SubscriberSender(subscriber)
 
 	for {
 		frame, err := protocol.ReadFrame(conn)
@@ -106,11 +120,11 @@ func (b *Broker) HandleSubscriber(conn net.Conn, id string, addr netip.AddrPort)
 			return
 		}
 
-		switch m := frame.(type) {
+		switch message := frame.(type) {
 		case protocol.Subscribe:
-			b.Trie.AddSubscription(sub, m.Filter, m.QoS)
+			broker.Trie.AddSubscription(subscriber, message.Filter, message.QoS)
 		case protocol.Unsubscribe:
-			b.Trie.RemoveSubscription(sub, m.Filter)
+			broker.Trie.RemoveSubscription(subscriber, message.Filter)
 		case protocol.Bye:
 			return
 		}

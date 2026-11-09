@@ -1,7 +1,9 @@
 package tests
 
 import (
+	"errors"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -243,5 +245,67 @@ func TestHandleClient_UnexpectedDisconnect(t *testing.T) {
 
 	if stillExists {
 		t.Fatalf("expected subscriber to be cleanly removed after abrupt TCP close")
+	}
+}
+
+// openSession completes a HELLO exchange with testBroker and returns the client end.
+func openSession(t *testing.T, testBroker *broker.Broker, role protocol.Role, udpPort uint16, id string) net.Conn {
+	t.Helper()
+	clientConn, serverConn := loopbackTCPPair(t)
+	go testBroker.HandleClient(serverConn)
+
+	if err := protocol.WriteFrame(clientConn, protocol.Hello{Role: role, UDPPort: udpPort, ID: id}); err != nil {
+		t.Fatalf("failed to send HELLO: %v", err)
+	}
+	if _, err := protocol.ReadFrame(clientConn); err != nil {
+		t.Fatalf("failed to read HELLO_OK: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	return clientConn
+}
+
+// TestHandleClient_ReusedIDTakesOverSession proves the newest session with an id closes the older one and stays registered after it ends.
+func TestHandleClient_ReusedIDTakesOverSession(t *testing.T) {
+	testCases := []struct {
+		name       string
+		role       protocol.Role
+		registered func(testBroker *broker.Broker) bool
+	}{
+		{"subscriber", protocol.RoleSubscriber, func(testBroker *broker.Broker) bool {
+			_, exists := testBroker.Subscribers["sameId"]
+			return exists
+		}},
+		{"publisher", protocol.RolePublisher, func(testBroker *broker.Broker) bool {
+			_, exists := testBroker.PubSessions["sameId"]
+			return exists
+		}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			testBroker := createTestBroker()
+			firstClient := openSession(t, testBroker, testCase.role, 8101, "sameId")
+			secondClient := openSession(t, testBroker, testCase.role, 8102, "sameId")
+
+			oneByte := make([]byte, 1)
+			firstClient.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+			if _, err := firstClient.Read(oneByte); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("first session read = %v, want it closed by the takeover", err)
+			}
+			firstClient.Close()
+			time.Sleep(30 * time.Millisecond)
+
+			testBroker.Mu.RLock()
+			stillRegistered := testCase.registered(testBroker)
+			testBroker.Mu.RUnlock()
+			if !stillRegistered {
+				t.Fatal("second session was removed by the first one's cleanup")
+			}
+
+			secondClient.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+			if _, err := secondClient.Read(oneByte); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("second session read = %v, want it still open", err)
+			}
+		})
 	}
 }
