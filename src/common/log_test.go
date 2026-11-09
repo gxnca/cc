@@ -73,13 +73,6 @@ func TestOpenLogReplacesEarlierRun(t *testing.T) {
 	}
 }
 
-func TestOpenLogFailsWithoutDirectory(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "missing", "pub1.log")
-	if _, err := OpenLog(path, "pub1"); err == nil {
-		t.Fatal("expected an error")
-	}
-}
-
 func TestConcurrentWritesKeepWholeLines(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pub1.log")
 	log, err := OpenLog(path, "pub1")

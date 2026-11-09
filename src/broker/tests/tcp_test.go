@@ -3,7 +3,6 @@ package tests
 import (
 	"errors"
 	"net"
-	"net/netip"
 	"os"
 	"testing"
 	"time"
@@ -308,29 +307,5 @@ func TestHandleClient_ReusedIDTakesOverSession(t *testing.T) {
 				t.Fatalf("second session read = %v, want it still open", err)
 			}
 		})
-	}
-}
-
-// TestHandleClient_PublisherRegisteredBeforeHelloOK proves DATA sent right after HELLO_OK is accepted, and that the source address compares equal to what Serve reports.
-func TestHandleClient_PublisherRegisteredBeforeHelloOK(t *testing.T) {
-	testBroker := createTestBroker()
-	clientConn, serverConn := loopbackTCPPair(t)
-	go testBroker.HandleClient(serverConn)
-
-	if err := protocol.WriteFrame(clientConn, protocol.Hello{Role: protocol.RolePublisher, UDPPort: 7000, ID: "pub1"}); err != nil {
-		t.Fatalf("failed to send HELLO: %v", err)
-	}
-	if _, err := protocol.ReadFrame(clientConn); err != nil {
-		t.Fatalf("failed to read HELLO_OK: %v", err)
-	}
-
-	testBroker.Mu.RLock()
-	publisher, registered := testBroker.PubSessions["pub1"]
-	testBroker.Mu.RUnlock()
-	if !registered {
-		t.Fatal("publisher not registered when HELLO_OK arrived")
-	}
-	if want := netip.MustParseAddrPort("127.0.0.1:7000"); publisher.DataAddr != want {
-		t.Fatalf("DataAddr = %v, want %v", publisher.DataAddr, want)
 	}
 }

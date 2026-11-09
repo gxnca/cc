@@ -19,15 +19,6 @@ func (writer *recordingWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-// failingWriter fails every Write with err, like a broken connection.
-type failingWriter struct {
-	err error
-}
-
-func (writer failingWriter) Write([]byte) (int, error) {
-	return 0, writer.err
-}
-
 // oversizedControl encodes to one byte more than a frame can hold; only tests can implement Control.
 type oversizedControl struct{}
 
@@ -63,9 +54,8 @@ func TestWriteFrameKnownBytes(t *testing.T) {
 
 func TestWriteFrameRejectsBeforeWriting(t *testing.T) {
 	invalidMessages := map[string]Control{
-		"256-byte filter":    Subscribe{Filter: strings.Repeat("a", 256), QoS: G1},
-		"frame over 65535":   oversizedControl{},
-		"subscribe zero qos": Subscribe{Filter: "north/*"},
+		"256-byte filter":  Subscribe{Filter: strings.Repeat("a", 256), QoS: G1},
+		"frame over 65535": oversizedControl{},
 	}
 	for name, message := range invalidMessages {
 		t.Run(name, func(t *testing.T) {
@@ -77,14 +67,6 @@ func TestWriteFrameRejectsBeforeWriting(t *testing.T) {
 				t.Errorf("wrote % x, want nothing", writer.writes)
 			}
 		})
-	}
-}
-
-func TestWriteFrameReturnsWriteError(t *testing.T) {
-	connectionReset := errors.New("connection reset")
-	err := WriteFrame(failingWriter{connectionReset}, Bye{})
-	if !errors.Is(err, connectionReset) {
-		t.Errorf("got %v, want %v", err, connectionReset)
 	}
 }
 

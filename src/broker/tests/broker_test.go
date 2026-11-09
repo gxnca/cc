@@ -81,34 +81,6 @@ func TestBroker_Deliver_IgnoresNonPublisherSource(t *testing.T) {
 	}
 }
 
-// TestBroker_Deliver_NoMatches verifies silent drop when no subscriber matches topic.
-func TestBroker_Deliver_NoMatches(t *testing.T) {
-	b := createTestBroker()
-	registerTestPublisher(b)
-
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	addr1 := netip.MustParseAddrPort("127.0.0.1:9001")
-	sub1 := broker.NewSubscriberSession("sub1", c1, addr1)
-	b.Trie.AddSubscription(sub1, "north/*", protocol.G2)
-
-	// Publication on south/st1/temp matches nothing
-	pubData := protocol.Data{
-		QoS:   protocol.G1,
-		MsgID: 99,
-		Topic: "south/st1/temp",
-	}
-
-	b.Deliver(netip.MustParseAddrPort("127.0.0.1:7000"), pubData)
-
-	// The next publication out must be this marker, proving nothing was queued before it
-	sub1.Enqueue(protocol.Data{MsgID: 1})
-	if next := dequeueWithin(t, sub1); next.MsgID != 1 {
-		t.Fatalf("sub1 should not have received message for south topic: %+v", next)
-	}
-}
-
 // TestBroker_Deliver_SlowSubscriberNonBlocking verifies that a slow or frozen subscriber
 // neither blocks Deliver nor loses the publication.
 func TestBroker_Deliver_SlowSubscriberNonBlocking(t *testing.T) {

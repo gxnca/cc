@@ -155,6 +155,9 @@ func TestTrie_RemoveSubscription(t *testing.T) {
 	if len(matchesEmpty) != 0 {
 		t.Fatalf("expected 0 matches after removing all subscriptions, got %d", len(matchesEmpty))
 	}
+
+	// Cancelling a filter the subscriber no longer has must do nothing
+	trie.RemoveSubscription(sub, "north/*")
 }
 
 // TestTrie_RemoveSubscriber verifies clean complete subscriber removal in O(1).

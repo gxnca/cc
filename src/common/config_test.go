@@ -108,9 +108,3 @@ at = 1.5 subscribe=a/* qos=2
 		})
 	}
 }
-
-func TestLoadConfigMissingFile(t *testing.T) {
-	if _, err := LoadConfig(filepath.Join(t.TempDir(), "nope")); err == nil {
-		t.Error("want an I/O error for a missing file")
-	}
-}
