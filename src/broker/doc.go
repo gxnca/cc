@@ -23,14 +23,15 @@
 // Every 100 ms, a subscriber silent for evict_after has its TCP connection
 // closed; its session, filters and queue are removed. Silence counts only
 // while a datagram waits for its ACK, from the later of the last ACK and that
-// datagram's first send, so an idle subscriber is never evicted.
+// datagram's first send, so an idle subscriber is never evicted. The broker
+// retransmits without limit, so eviction is what ends retries to a silent
+// subscriber and one frozen for less than evict_after loses nothing.
 //
 // # Concurrency
 //
 // Trie.mu and SubscriberSession.mu are never held together.
 package broker
 
-// TODO(broker): retries give up after 5 x 200 ms, well before evict_after, so a subscriber frozen for less than evict_after loses data
 // TODO(broker): SubscriberSender exits on any Send error and leaves the session registered
 // TODO(broker): a second session with the same id replaces the first, and the first one's cleanup then deletes it
 // TODO(broker): Deliver does not check that the sender is a publisher

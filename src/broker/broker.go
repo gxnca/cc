@@ -54,7 +54,7 @@ func Run(id, configPath string) error {
 		return fmt.Errorf("broker %s load config: %w", id, err)
 	}
 
-	b := NewBroker(cfg)
+	broker := NewBroker(cfg)
 
 	udpAddr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.DataPort)
 	udpConn, err := net.ListenPacket("udp", udpAddr)
@@ -65,24 +65,24 @@ func Run(id, configPath string) error {
 	connection := transport.New(udpConn, transport.Config{
 		Window:     1,
 		RTO:        200 * time.Millisecond,
-		MaxRetries: 5,
+		MaxRetries: transport.UnlimitedRetries,
 	})
-	b.Transport = connection
+	broker.Transport = connection
 
 	go func() {
-		_ = connection.Serve(b.Deliver)
+		_ = connection.Serve(broker.Deliver)
 	}()
 
 	tcpAddr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.ControlPort)
 	listener, err := net.Listen("tcp", tcpAddr)
 	if err != nil {
-		_ = b.Transport.Close()
+		_ = broker.Transport.Close()
 		return fmt.Errorf("broker %s listen tcp %s: %w", id, tcpAddr, err)
 	}
-	b.TCPListener = listener
+	broker.TCPListener = listener
 
-	go b.AcceptTCP()
-	go b.EvictionLoop()
+	go broker.AcceptTCP()
+	go broker.EvictionLoop()
 
 	fmt.Fprintf(os.Stderr, "broker %s started (control: %s, data: %s)\n", id, tcpAddr, udpAddr)
 
@@ -91,7 +91,7 @@ func Run(id, configPath string) error {
 		<-time.After(remaining)
 	}
 
-	b.Close()
+	broker.Close()
 	return nil
 }
 

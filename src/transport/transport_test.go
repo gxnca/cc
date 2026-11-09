@@ -129,6 +129,43 @@ func TestUnackedSilenceStartsAtFirstSend(t *testing.T) {
 	}
 }
 
+// TestUnlimitedRetriesLastUntilPeerRemoved proves a silent peer keeps being retried, and only RemovePeer stops it.
+func TestUnlimitedRetriesLastUntilPeerRemoved(t *testing.T) {
+	socket, _ := listen(t)
+	silentPeerSocket, silentPeer := listen(t)
+	defer silentPeerSocket.Close()
+	connection := New(socket, Config{Window: 1, RTO: 5 * time.Millisecond, MaxRetries: UnlimitedRetries})
+	defer connection.Close()
+	connection.AddPeer(silentPeer)
+
+	if err := connection.Send(silentPeer, protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/s1/temp"}); err != nil {
+		t.Fatal(err)
+	}
+
+	buffer := make([]byte, 1500)
+	silentPeerSocket.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for copies := 0; copies < 10; copies++ {
+		if _, _, err := silentPeerSocket.ReadFrom(buffer); err != nil {
+			t.Fatalf("got %d copies, want 10: %v", copies, err)
+		}
+	}
+	if waiting, _ := connection.Unacked(silentPeer); waiting != 1 {
+		t.Fatalf("waiting = %d after retries, want 1", waiting)
+	}
+
+	connection.RemovePeer(silentPeer)
+	silentPeerSocket.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+	for {
+		if _, _, err := silentPeerSocket.ReadFrom(buffer); err != nil {
+			break
+		}
+	}
+	silentPeerSocket.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+	if _, _, err := silentPeerSocket.ReadFrom(buffer); err == nil {
+		t.Fatal("datagram retransmitted after RemovePeer")
+	}
+}
+
 func TestDial(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

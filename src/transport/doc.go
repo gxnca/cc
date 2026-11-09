@@ -7,7 +7,8 @@
 // Send gives each DATA the next seq of its peer and blocks while the peer has
 // Window datagrams waiting for an ACK. A datagram is resent with the same seq
 // every RTO until its ACK arrives; after MaxRetries retransmissions it is
-// dropped and no longer counts in Unacked.
+// dropped and no longer counts in Unacked. With UnlimitedRetries it is resent
+// until its peer is removed.
 //
 // Serve accepts datagrams only from peers added with AddPeer, drops malformed
 // ones, and ACKs every DATA, duplicates included, before passing it on.

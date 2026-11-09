@@ -15,8 +15,11 @@ import (
 type Config struct {
 	Window     int           // max unacked datagrams per peer, >= 1
 	RTO        time.Duration // retransmission timeout
-	MaxRetries int           // retransmissions before giving up on a datagram
+	MaxRetries int           // retransmissions before giving up on a datagram, or UnlimitedRetries
 }
+
+// UnlimitedRetries keeps retransmitting a datagram until its ACK arrives or its peer is removed.
+const UnlimitedRetries = -1
 
 // Conn wraps the one UDP socket of a process.
 type Conn struct {
@@ -102,8 +105,9 @@ func (c *Conn) RemovePeer(p netip.AddrPort) {
 
 // Send sets publication.Seq to the next seq for to, blocks while to already has Window
 // unacked datagrams, sends and returns. The datagram is resent with the same
-// seq every RTO until its ACK arrives or MaxRetries retransmissions time out;
-// then it is dropped from pending (it no longer counts in Unacked).
+// seq every RTO until its ACK arrives, its peer is removed or MaxRetries
+// retransmissions time out; then it is dropped from pending (it no longer
+// counts in Unacked).
 func (connection *Conn) Send(to netip.AddrPort, publication protocol.Data) error {
 	to = norm(to)
 	connection.mu.Lock()
@@ -136,20 +140,21 @@ func (connection *Conn) Send(to netip.AddrPort, publication protocol.Data) error
 	return err
 }
 
-func (c *Conn) timeout(to netip.AddrPort, p *peer, seq uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	pd := p.pending[seq]
-	if pd == nil { // acked, peer removed or conn closed meanwhile
+func (connection *Conn) timeout(to netip.AddrPort, destination *peer, seq uint32) {
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	waitingDatagram := destination.pending[seq]
+	if waitingDatagram == nil { // acked, peer removed or conn closed meanwhile
 		return
 	}
-	if pd.timeouts++; pd.timeouts > c.cfg.MaxRetries {
-		delete(p.pending, seq)
-		c.cond.Broadcast()
+	waitingDatagram.timeouts++
+	if connection.cfg.MaxRetries != UnlimitedRetries && waitingDatagram.timeouts > connection.cfg.MaxRetries {
+		delete(destination.pending, seq)
+		connection.cond.Broadcast()
 		return
 	}
-	c.pc.WriteTo(pd.encoded, net.UDPAddrFromAddrPort(to)) // on error the next timeout retries
-	pd.timer.Reset(c.cfg.RTO)
+	connection.pc.WriteTo(waitingDatagram.encoded, net.UDPAddrFromAddrPort(to)) // on error the next timeout retries
+	waitingDatagram.timer.Reset(connection.cfg.RTO)
 }
 
 // Unacked returns how many datagrams to address wait for an ACK and when that
