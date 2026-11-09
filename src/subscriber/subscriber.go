@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"cc/common"
@@ -11,7 +12,7 @@ import (
 	"cc/transport"
 )
 
-// Run opens a session with the broker, subscribes, logs every delivery until duration has passed since process start, then sends BYE.
+// Run opens a session with the broker, subscribes, runs the at actions, logs every delivery until duration has passed since process start, then sends BYE.
 func Run(id, configPath string) error {
 	start := time.Now()
 
@@ -67,12 +68,26 @@ func Run(id, configPath string) error {
 		}
 	}
 
+	stop := make(chan struct{})
+	actionsFinished := make(chan struct{})
+	go func() {
+		defer close(actionsFinished)
+		runTimedActions(control, start, config.At, stop)
+	}()
+	// Stops the scheduler and waits for it, so no SUBSCRIBE can follow BYE
+	stopActions := sync.OnceFunc(func() {
+		close(stop)
+		<-actionsFinished
+	})
+	defer stopActions()
+
 	select {
 	case <-time.After(config.Duration - time.Since(start)):
 	case err := <-failure:
 		return err
 	}
 
+	stopActions()
 	// The session ends with the process anyway
 	_ = protocol.WriteFrame(control, protocol.Bye{})
 	return nil

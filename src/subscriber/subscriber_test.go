@@ -127,7 +127,7 @@ func writeTestConfig(t *testing.T, content string) string {
 	return path
 }
 
-func TestRunSubscribesLogsDeliveriesAndSaysByeAtDuration(t *testing.T) {
+func TestRunSubscribesRunsActionsLogsDeliveriesAndSaysByeAtDuration(t *testing.T) {
 	broker := startFakeBroker(t)
 	logPath := filepath.Join(t.TempDir(), "sub1.log")
 	configPath := writeTestConfig(t, fmt.Sprintf(`broker_control = %s
@@ -135,6 +135,9 @@ log            = %s
 duration       = 0.5
 subscribe      = north/station7/humidity qos=2
 subscribe      = north/* qos=1
+at             = 0.2 unsubscribe=north/*
+at             = 0.2 subscribe=south/* qos=2
+at             = 10 subscribe=after/duration/* qos=1
 `, broker.controlAddress, logPath))
 
 	start := time.Now()
@@ -162,6 +165,19 @@ subscribe      = north/* qos=1
 		if ackSeq := broker.sendData(t, subscriberData, arrival); ackSeq != arrival.Seq {
 			t.Fatalf("ACK seq %d, want %d", ackSeq, arrival.Seq)
 		}
+	}
+
+	wantActions := []protocol.Control{
+		protocol.Unsubscribe{Filter: "north/*"},
+		protocol.Subscribe{Filter: "south/*", QoS: protocol.G2},
+	}
+	for _, want := range wantActions {
+		if got := broker.nextFrame(t); got != want {
+			t.Fatalf("frame %#v, want %#v", got, want)
+		}
+	}
+	if sinceStart := time.Since(start); sinceStart < 200*time.Millisecond {
+		t.Fatalf("at actions sent after %v, before their 0.2 s", sinceStart)
 	}
 
 	if frame := broker.nextFrame(t); frame != (protocol.Bye{}) {
