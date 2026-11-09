@@ -4,6 +4,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"syscall"
 	"testing"
 	"time"
 
@@ -163,6 +164,40 @@ func TestUnlimitedRetriesLastUntilPeerRemoved(t *testing.T) {
 	silentPeerSocket.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
 	if _, _, err := silentPeerSocket.ReadFrom(buffer); err == nil {
 		t.Fatal("datagram retransmitted after RemovePeer")
+	}
+}
+
+// failingWrites fails its first failuresLeft writes; Conn only writes while holding its lock.
+type failingWrites struct {
+	net.PacketConn
+	failuresLeft int
+}
+
+func (socket *failingWrites) WriteTo(datagram []byte, address net.Addr) (int, error) {
+	if socket.failuresLeft > 0 {
+		socket.failuresLeft--
+		return 0, syscall.ENETUNREACH
+	}
+	return socket.PacketConn.WriteTo(datagram, address)
+}
+
+// TestSendSurvivesFailedWrite proves a failed first write is not reported and the datagram still arrives by retransmission.
+func TestSendSurvivesFailedWrite(t *testing.T) {
+	socket, _ := listen(t)
+	receiverSocket, receiver := listen(t)
+	defer receiverSocket.Close()
+	connection := New(&failingWrites{PacketConn: socket, failuresLeft: 1}, Config{Window: 1, RTO: 5 * time.Millisecond, MaxRetries: 100})
+	defer connection.Close()
+	connection.AddPeer(receiver)
+
+	if err := connection.Send(receiver, protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/s1/temp"}); err != nil {
+		t.Fatalf("Send = %v, want nil because the datagram stays pending", err)
+	}
+
+	buffer := make([]byte, 1500)
+	receiverSocket.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := receiverSocket.ReadFrom(buffer); err != nil {
+		t.Fatalf("datagram never retransmitted: %v", err)
 	}
 }
 

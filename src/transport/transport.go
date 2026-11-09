@@ -107,7 +107,7 @@ func (c *Conn) RemovePeer(p netip.AddrPort) {
 // unacked datagrams, sends and returns. The datagram is resent with the same
 // seq every RTO until its ACK arrives, its peer is removed or MaxRetries
 // retransmissions time out; then it is dropped from pending (it no longer
-// counts in Unacked).
+// counts in Unacked). A failed write is retried the same way, so it is not an error.
 func (connection *Conn) Send(to netip.AddrPort, publication protocol.Data) error {
 	to = norm(to)
 	connection.mu.Lock()
@@ -136,8 +136,8 @@ func (connection *Conn) Send(to netip.AddrPort, publication protocol.Data) error
 	waitingDatagram.timer = time.AfterFunc(connection.cfg.RTO, func() { connection.timeout(to, destination, seq) })
 	destination.pending[seq] = waitingDatagram
 	// A failed write stays pending: the retransmission timer retries it.
-	_, err = connection.pc.WriteTo(encoded, net.UDPAddrFromAddrPort(to))
-	return err
+	connection.pc.WriteTo(encoded, net.UDPAddrFromAddrPort(to))
+	return nil
 }
 
 func (connection *Conn) timeout(to netip.AddrPort, destination *peer, seq uint32) {

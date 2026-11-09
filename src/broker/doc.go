@@ -32,7 +32,6 @@
 // Trie.mu and SubscriberSession.mu are never held together.
 package broker
 
-// TODO(broker): SubscriberSender exits on any Send error and leaves the session registered
 // TODO(broker): a second session with the same id replaces the first, and the first one's cleanup then deletes it
 // TODO(broker): Deliver does not check that the sender is a publisher
 // TODO(broker): phase 4: Dial each peer as role broker and forward between brokers
