@@ -20,6 +20,7 @@ type fakeBroker struct {
 	controlAddress string
 	dataSocket     net.PacketConn
 	subscriberData chan netip.AddrPort
+	sessions       chan net.Conn
 	frames         chan protocol.Control
 	closed         chan error
 }
@@ -43,6 +44,7 @@ func startFakeBroker(t *testing.T) *fakeBroker {
 		controlAddress: listener.Addr().String(),
 		dataSocket:     dataSocket,
 		subscriberData: make(chan netip.AddrPort, 1),
+		sessions:       make(chan net.Conn, 1),
 		frames:         make(chan protocol.Control, 16),
 		closed:         make(chan error, 1),
 	}
@@ -53,6 +55,7 @@ func startFakeBroker(t *testing.T) *fakeBroker {
 			return
 		}
 		defer session.Close()
+		broker.sessions <- session
 
 		message, err := protocol.ReadFrame(session)
 		hello, isHello := message.(protocol.Hello)
@@ -93,8 +96,8 @@ func (broker *fakeBroker) nextFrame(t *testing.T) protocol.Control {
 	return nil
 }
 
-// sendData sends publication to the subscriber and returns the seq of the ACK that comes back.
-func (broker *fakeBroker) sendData(t *testing.T, to netip.AddrPort, publication protocol.Data) uint32 {
+// writeData sends publication to the subscriber without waiting for its ACK.
+func (broker *fakeBroker) writeData(t *testing.T, to netip.AddrPort, publication protocol.Data) {
 	t.Helper()
 	datagram, err := publication.Encode()
 	if err != nil {
@@ -103,6 +106,12 @@ func (broker *fakeBroker) sendData(t *testing.T, to netip.AddrPort, publication 
 	if _, err := broker.dataSocket.WriteTo(datagram, net.UDPAddrFromAddrPort(to)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// sendData sends publication to the subscriber and returns the seq of the ACK that comes back.
+func (broker *fakeBroker) sendData(t *testing.T, to netip.AddrPort, publication protocol.Data) uint32 {
+	t.Helper()
+	broker.writeData(t, to, publication)
 
 	buffer := make([]byte, 64)
 	broker.dataSocket.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -201,5 +210,45 @@ at             = 10 subscribe=after/duration/* qos=1
 	want := []string{humidity + " 7", temperature + " 8", temperature + " 8"}
 	if got := loggedDeliveries(t, logPath); !slices.Equal(got, want) {
 		t.Fatalf("log = %q, want %q", got, want)
+	}
+}
+
+func TestRunStopsLoggingWhenTheBrokerEndsTheSessionAndExitsAtDuration(t *testing.T) {
+	broker := startFakeBroker(t)
+	logPath := filepath.Join(t.TempDir(), "sub1.log")
+	configPath := writeTestConfig(t, fmt.Sprintf(`broker_control = %s
+log            = %s
+duration       = 0.6
+subscribe      = north/* qos=1
+`, broker.controlAddress, logPath))
+
+	start := time.Now()
+	runResult := make(chan error, 1)
+	go func() { runResult <- Run("sub1", configPath) }()
+
+	broker.nextFrame(t)
+	subscriberData := <-broker.subscriberData
+	broker.sendData(t, subscriberData, protocol.Data{QoS: protocol.G1, Seq: 0, MsgID: 1, Topic: temperature})
+
+	session := <-broker.sessions
+	session.Close()
+	time.Sleep(50 * time.Millisecond)
+	broker.writeData(t, subscriberData, protocol.Data{QoS: protocol.G1, Seq: 1, MsgID: 2, Topic: temperature})
+
+	select {
+	case err := <-runResult:
+		if err != nil {
+			t.Fatalf("Run = %v, want nil after the broker ended the session", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	if elapsed := time.Since(start); elapsed < 600*time.Millisecond {
+		t.Fatalf("Run returned after %v, before duration", elapsed)
+	}
+
+	want := []string{temperature + " 1"}
+	if got := loggedDeliveries(t, logPath); !slices.Equal(got, want) {
+		t.Fatalf("log = %q, want %q: nothing published after the session closed may be logged", got, want)
 	}
 }

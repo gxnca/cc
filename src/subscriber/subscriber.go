@@ -61,6 +61,7 @@ func Run(id, configPath string) error {
 		return err
 	}
 	defer control.Close()
+	brokerEndedSession := watchSessionEnd(control)
 
 	for _, subscription := range config.Subscribe {
 		if err := protocol.WriteFrame(control, protocol.Subscribe{Filter: subscription.Filter, QoS: subscription.QoS}); err != nil {
@@ -81,14 +82,39 @@ func Run(id, configPath string) error {
 	})
 	defer stopActions()
 
+	durationEnd := time.After(config.Duration - time.Since(start))
 	select {
-	case <-time.After(config.Duration - time.Since(start)):
+	case <-durationEnd:
 	case err := <-failure:
 		return err
+	case <-brokerEndedSession:
+		// Nothing published after the session closed may be logged, but the process still ends at duration
+		connection.Close()
+		stopActions()
+		<-durationEnd
+		return nil
 	}
 
 	stopActions()
 	// The session ends with the process anyway
 	_ = protocol.WriteFrame(control, protocol.Bye{})
 	return nil
+}
+
+// watchSessionEnd returns a channel closed when the broker ends the session: eviction, shutdown or its own BYE.
+func watchSessionEnd(control net.Conn) <-chan struct{} {
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		for {
+			frame, err := protocol.ReadFrame(control)
+			if err != nil {
+				return
+			}
+			if _, isBye := frame.(protocol.Bye); isBye {
+				return
+			}
+		}
+	}()
+	return ended
 }

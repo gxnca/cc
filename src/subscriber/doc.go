@@ -5,8 +5,10 @@
 // file order on ties) and logs every delivery. A G1 delivery is always
 // logged; a G2 delivery only the first time its (topic, msg_id) is seen. At
 // duration from process start it stops the at actions, sends BYE and
-// returns. A failed log write or UDP read loop ends Run with an error.
+// returns. If the broker ends the session first (eviction, shutdown or its
+// own BYE), Run closes the UDP socket at once, so nothing published later is
+// logged, and still returns only at duration. A failed log write or UDP read
+// loop ends Run with an error.
 package subscriber
 
-// TODO(subscriber): on TCP close (eviction or broker shutdown), close the UDP socket and wait out duration
 // TODO(test): under loss, G1 logs show some duplicate (topic, msg_id) lines and G2 logs show none
