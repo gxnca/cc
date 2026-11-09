@@ -1,9 +1,12 @@
 // Package subscriber runs the subscriber (operations centre) role.
 //
-// Not implemented yet: Run prints a line and returns.
+// Run opens a session with the broker, sends a SUBSCRIBE for each subscribe
+// key and logs every delivery. A G1 delivery is always logged; a G2 delivery
+// only the first time its (topic, msg_id) is seen. At duration from process
+// start it sends BYE and returns. A failed log write or UDP read loop ends
+// Run with an error.
 package subscriber
 
-// TODO(subscriber): Run skeleton: start time, LoadConfig, OpenLog, UDP socket + transport.New + go Serve, Dial, initial SUBSCRIBEs, BYE and return at duration
-// TODO(subscriber): `at` scheduler with time.AfterFunc relative to process start
-// TODO(subscriber): deliver: log G1 always, G2 through a seen-set keyed by (topic, msg_id)
+// TODO(subscriber): `at` scheduler: one goroutine, entries sorted by After with file order on ties, relative to process start
+// TODO(subscriber): on TCP close (eviction or broker shutdown), close the UDP socket and wait out duration
 // TODO(test): under loss, G1 logs show some duplicate (topic, msg_id) lines and G2 logs show none

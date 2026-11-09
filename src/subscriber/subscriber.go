@@ -2,11 +2,78 @@ package subscriber
 
 import (
 	"fmt"
-	"os"
+	"net"
+	"net/netip"
+	"time"
+
+	"cc/common"
+	"cc/protocol"
+	"cc/transport"
 )
 
-// Run starts the subscriber role; still a stub that prints a line and returns.
+// Run opens a session with the broker, subscribes, logs every delivery until duration has passed since process start, then sends BYE.
 func Run(id, configPath string) error {
-	fmt.Fprintf(os.Stderr, "subscriber %s started\n", id)
+	start := time.Now()
+
+	config, err := common.LoadConfig(configPath)
+	if err != nil {
+		return err
+	}
+
+	deliveryLog, err := common.OpenLog(config.Log, id)
+	if err != nil {
+		return err
+	}
+	defer deliveryLog.Close()
+
+	socket, err := net.ListenPacket("udp4", ":0")
+	if err != nil {
+		return err
+	}
+
+	// The subscriber never sends DATA, so window and retransmission settings are unused
+	connection := transport.New(socket, transport.Config{})
+	defer connection.Close()
+
+	failure := make(chan error, 1)
+	reportFailure := func(err error) {
+		select {
+		case failure <- err:
+		default:
+		}
+	}
+
+	recorder := newDeliveryRecorder(deliveryLog)
+	go func() {
+		err := connection.Serve(func(_ netip.AddrPort, publication protocol.Data) {
+			if err := recorder.deliver(publication); err != nil {
+				reportFailure(fmt.Errorf("delivery log: %w", err))
+			}
+		})
+		if err != nil {
+			reportFailure(fmt.Errorf("event read loop: %w", err))
+		}
+	}()
+
+	control, _, err := transport.Dial(config.BrokerControl, protocol.RoleSubscriber, id, connection)
+	if err != nil {
+		return err
+	}
+	defer control.Close()
+
+	for _, subscription := range config.Subscribe {
+		if err := protocol.WriteFrame(control, protocol.Subscribe{Filter: subscription.Filter, QoS: subscription.QoS}); err != nil {
+			return err
+		}
+	}
+
+	select {
+	case <-time.After(config.Duration - time.Since(start)):
+	case err := <-failure:
+		return err
+	}
+
+	// The session ends with the process anyway
+	_ = protocol.WriteFrame(control, protocol.Bye{})
 	return nil
 }
