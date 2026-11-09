@@ -29,6 +29,12 @@ if ! mkdir -p "$bindir" 2>/dev/null || [ ! -w "$bindir" ]; then
 fi
 bin="$bindir/cc"
 
+# mkdir is atomic and needs nothing beyond coreutils; flock may not be on the
+# grading image. A lock older than any real build was left by a killed build.
+# Its age decides, not a PID: nodes may not share a PID namespace.
+lock="$bindir/.build.lock.d"
+stale_lock_minutes=5
+
 # Stale if the binary is missing or anything under src/ (files or directories,
 # so deletions count too) is newer than it.
 needs_build() {
@@ -36,23 +42,27 @@ needs_build() {
 }
 
 if needs_build; then
-	# The three roles may start at the same instant. flock serialises them: the
-	# first one builds, the others wait for the lock and then re-check, see a
-	# fresh binary and skip. The lock is held by fd 9 of this subshell only, so
-	# it is released before `exec` below; otherwise the long-running process
-	# would inherit it and block every later run.sh.
+	# The three roles may start at the same instant. The first mkdir wins and
+	# builds; the others wait, and stop waiting as soon as the binary is fresh.
+	# The subshell releases the lock before `exec` below.
 	(
-		flock 9
+		until mkdir "$lock" 2>/dev/null; do
+			needs_build || exit 0
+			if [ -n "$(find "$lock" -maxdepth 0 -mmin +"$stale_lock_minutes" -print 2>/dev/null)" ]; then
+				rmdir "$lock" 2>/dev/null || true
+			fi
+			sleep 1
+		done
+		trap 'rm -f "${tmp:-}"; rmdir "$lock" 2>/dev/null || true' EXIT
 		if needs_build; then
 			echo "run.sh: building $bin" >&2
 			# Build to a temp file in the same directory, then rename: mv within
 			# one filesystem is atomic, so nobody ever execs a half-written binary.
 			tmp=$(mktemp "$bindir/.cc.XXXXXX")
-			trap 'rm -f "$tmp"' EXIT
 			(cd "$here/src" && go build -o "$tmp" .)
 			mv -f "$tmp" "$bin"
 		fi
-	) 9>"$bindir/.build.lock"
+	)
 fi
 
 # exec replaces this shell with the binary (same PID, same process group), so

@@ -32,7 +32,6 @@ package main
 
 // Work items
 //
-// TODO(run.sh): replace flock with a mkdir lock (flock is not guaranteed on the grader); keep the build-to-temp + mv and the re-check after taking the lock
 // TODO(test): script that builds the CORE topology: 4 routers in a ring, 5 LANs, addresses and links from the assignment tables
 // TODO(test): config files for the phase 1-3 nodes (broker1, pub1-3, sub1-6) with absolute log paths
 // TODO(test): contract check: delete bin/, start the three roles at once from another directory, one build, all three run and exit on their own
@@ -41,7 +40,6 @@ package main
 // TODO(report): sequence diagrams with field values: HELLO/HELLO_OK/SUBSCRIBE, DATA/ACK, a loss and its retransmission
 // TODO(report): test section from the captures: TCP session before the first datagram, retransmissions, no datagrams to non-subscribers or after UNSUBSCRIBE, datagrams per delivery with overlapping filters
 //
-// OPEN(run.sh): a build killed while holding the mkdir lock leaves the directory behind (flock was released by the kernel): how do later runs detect a stale lock?
 // OPEN(main): handle SIGTERM (e.g. send BYE) or keep the default action? Log lines are already on disk either way
 
 import (
