@@ -125,18 +125,35 @@ func (b *Broker) Close() {
 	}
 }
 
-// Deliver is the transport.Serve callback: it queues one copy per matching subscriber, with its effective qos, and never blocks.
-func (b *Broker) Deliver(from netip.AddrPort, d protocol.Data) {
-	matches := b.Trie.Match(d.Topic, d.QoS)
+// Deliver is the transport.Serve callback: it ignores DATA not sent by a publisher, queues one copy per matching subscriber, with its effective qos, and never blocks.
+func (broker *Broker) Deliver(from netip.AddrPort, publication protocol.Data) {
+	if !broker.isPublisher(from) {
+		return
+	}
+
+	matches := broker.Trie.Match(publication.Topic, publication.QoS)
 	if len(matches) == 0 {
 		return
 	}
 
-	for sub, effQoS := range matches {
-		dCopy := d
-		dCopy.QoS = effQoS
-		sub.Enqueue(dCopy)
+	for subscriber, effectiveQoS := range matches {
+		delivery := publication
+		delivery.QoS = effectiveQoS
+		subscriber.Enqueue(delivery)
 	}
+}
+
+// isPublisher reports whether address belongs to a publisher session.
+func (broker *Broker) isPublisher(address netip.AddrPort) bool {
+	broker.Mu.RLock()
+	defer broker.Mu.RUnlock()
+
+	for _, publisher := range broker.PubSessions {
+		if publisher.DataAddr == address {
+			return true
+		}
+	}
+	return false
 }
 
 // SubscriberSender sends one subscriber's queued publications until its session closes; the filter check comes after the window wait, so an UNSUBSCRIBE during the wait counts.

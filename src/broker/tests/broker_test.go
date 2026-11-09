@@ -13,6 +13,7 @@ import (
 // TestBroker_Deliver verifies fan-out delivery, effective QoS, and MsgID preservation.
 func TestBroker_Deliver(t *testing.T) {
 	b := createTestBroker()
+	registerTestPublisher(b)
 
 	// Create 2 subscribers: sub1 with G2 on north/*, sub2 with G1 on north/st1/temp
 	c1, c2 := net.Pipe()
@@ -53,9 +54,36 @@ func TestBroker_Deliver(t *testing.T) {
 	}
 }
 
+// registerTestPublisher registers the publisher at testPublisherAddr, the source Deliver tests use.
+func registerTestPublisher(testBroker *broker.Broker) {
+	testBroker.PubSessions["testPublisher"] = broker.NewPublisherSession("testPublisher", nil, netip.MustParseAddrPort("127.0.0.1:7000"))
+}
+
+// TestBroker_Deliver_IgnoresNonPublisherSource proves DATA from an address that is not a publisher reaches no subscriber.
+func TestBroker_Deliver_IgnoresNonPublisherSource(t *testing.T) {
+	testBroker := createTestBroker()
+	registerTestPublisher(testBroker)
+
+	sessionEnd, peerEnd := net.Pipe()
+	defer sessionEnd.Close()
+	defer peerEnd.Close()
+	subscriberAddress := netip.MustParseAddrPort("127.0.0.1:9001")
+	subscriber := broker.NewSubscriberSession("sub1", sessionEnd, subscriberAddress)
+	testBroker.Trie.AddSubscription(subscriber, "north/*", protocol.G1)
+
+	testBroker.Deliver(subscriberAddress, protocol.Data{QoS: protocol.G1, MsgID: 99, Topic: "north/st1/temp"})
+
+	// The next publication out must be this marker, proving nothing was queued before it
+	subscriber.Enqueue(protocol.Data{MsgID: 1})
+	if next := dequeueWithin(t, subscriber); next.MsgID != 1 {
+		t.Fatalf("subscriber received DATA from a non-publisher: %+v", next)
+	}
+}
+
 // TestBroker_Deliver_NoMatches verifies silent drop when no subscriber matches topic.
 func TestBroker_Deliver_NoMatches(t *testing.T) {
 	b := createTestBroker()
+	registerTestPublisher(b)
 
 	c1, c2 := net.Pipe()
 	defer c1.Close()
@@ -84,6 +112,7 @@ func TestBroker_Deliver_NoMatches(t *testing.T) {
 // neither blocks Deliver nor loses the publication.
 func TestBroker_Deliver_SlowSubscriberNonBlocking(t *testing.T) {
 	b := createTestBroker()
+	registerTestPublisher(b)
 
 	c1, c2 := net.Pipe()
 	defer c1.Close()
