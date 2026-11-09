@@ -18,8 +18,8 @@ type fakeTransport struct {
 }
 
 type unackedState struct {
-	count   int
-	lastAck time.Time
+	count       int
+	silentSince time.Time
 }
 
 func newFakeTransport() *fakeTransport {
@@ -47,7 +47,7 @@ func (fake *fakeTransport) Unacked(peer netip.AddrPort) (int, time.Time) {
 	fake.mutex.Lock()
 	defer fake.mutex.Unlock()
 	state := fake.unacked[peer]
-	return state.count, state.lastAck
+	return state.count, state.silentSince
 }
 
 func (fake *fakeTransport) Close() error {
@@ -65,8 +65,8 @@ func (fake *fakeTransport) SentData() []protocol.Data {
 }
 
 // SetUnacked sets what Unacked reports for peer.
-func (fake *fakeTransport) SetUnacked(peer netip.AddrPort, count int, lastAck time.Time) {
+func (fake *fakeTransport) SetUnacked(peer netip.AddrPort, count int, silentSince time.Time) {
 	fake.mutex.Lock()
 	defer fake.mutex.Unlock()
-	fake.unacked[peer] = unackedState{count, lastAck}
+	fake.unacked[peer] = unackedState{count, silentSince}
 }

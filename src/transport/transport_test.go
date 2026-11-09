@@ -89,6 +89,46 @@ func TestSendServeLossy(t *testing.T) {
 	}
 }
 
+// TestUnackedSilenceStartsAtFirstSend proves idle time does not count as silence and retransmissions do not reset it.
+func TestUnackedSilenceStartsAtFirstSend(t *testing.T) {
+	socket, _ := listen(t)
+	silentPeerSocket, silentPeer := listen(t)
+	defer silentPeerSocket.Close()
+	connection := New(socket, Config{Window: 2, RTO: 5 * time.Millisecond, MaxRetries: 1000})
+	defer connection.Close()
+	connection.AddPeer(silentPeer)
+
+	time.Sleep(30 * time.Millisecond)
+	if waiting, silentSince := connection.Unacked(silentPeer); waiting != 0 || !silentSince.IsZero() {
+		t.Fatalf("idle peer: Unacked = %d, %v, want 0 and the zero time", waiting, silentSince)
+	}
+
+	publication := protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/s1/temp"}
+	beforeSend := time.Now()
+	if err := connection.Send(silentPeer, publication); err != nil {
+		t.Fatal(err)
+	}
+	afterSend := time.Now()
+
+	time.Sleep(30 * time.Millisecond)
+	waiting, silentSince := connection.Unacked(silentPeer)
+	if waiting != 1 {
+		t.Fatalf("waiting = %d, want 1", waiting)
+	}
+	if silentSince.Before(beforeSend) || silentSince.After(afterSend) {
+		t.Fatalf("silentSince = %v, want the first send, between %v and %v", silentSince, beforeSend, afterSend)
+	}
+
+	if err := connection.Send(silentPeer, publication); err != nil {
+		t.Fatal(err)
+	}
+	beforeAck := time.Now()
+	connection.ack(silentPeer, 1)
+	if waiting, silentSince = connection.Unacked(silentPeer); waiting != 1 || silentSince.Before(beforeAck) {
+		t.Fatalf("after an ACK: Unacked = %d, %v, want 1 and a time after %v", waiting, silentSince, beforeAck)
+	}
+}
+
 func TestDial(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

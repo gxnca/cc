@@ -171,20 +171,20 @@ func (b *Broker) EvictionLoop() {
 	}
 }
 
-// CheckEvictions closes the session of every subscriber with pending datagrams and no ACK for evict_after.
-func (b *Broker) CheckEvictions() {
-	b.Mu.RLock()
-	subs := make([]*SubscriberSession, 0, len(b.Subscribers))
-	for _, s := range b.Subscribers {
-		subs = append(subs, s)
+// CheckEvictions closes the session of every subscriber silent for evict_after while datagrams wait for its ACK.
+func (broker *Broker) CheckEvictions() {
+	broker.Mu.RLock()
+	subscribers := make([]*SubscriberSession, 0, len(broker.Subscribers))
+	for _, subscriber := range broker.Subscribers {
+		subscribers = append(subscribers, subscriber)
 	}
-	b.Mu.RUnlock()
+	broker.Mu.RUnlock()
 
 	now := time.Now()
-	for _, s := range subs {
-		n, lastAck := b.Transport.Unacked(s.DataAddr)
-		if n > 0 && now.Sub(lastAck) >= b.Cfg.EvictAfter {
-			_ = s.Close()
+	for _, subscriber := range subscribers {
+		waiting, silentSince := broker.Transport.Unacked(subscriber.DataAddr)
+		if waiting > 0 && now.Sub(silentSince) >= broker.Cfg.EvictAfter {
+			_ = subscriber.Close()
 		}
 	}
 }
