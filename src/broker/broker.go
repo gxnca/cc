@@ -70,8 +70,11 @@ func Run(id, configPath string) error {
 	})
 	broker.Transport = connection
 
+	serveFailure := make(chan error, 1)
 	go func() {
-		_ = connection.Serve(broker.Deliver)
+		if err := connection.Serve(broker.Deliver); err != nil {
+			serveFailure <- err
+		}
 	}()
 
 	tcpAddr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.ControlPort)
@@ -87,13 +90,19 @@ func Run(id, configPath string) error {
 
 	fmt.Fprintf(os.Stderr, "broker %s started (control: %s, data: %s)\n", id, tcpAddr, udpAddr)
 
-	remaining := cfg.Duration - time.Since(start)
-	if remaining > 0 {
-		<-time.After(remaining)
-	}
+	return broker.RunUntil(cfg.Duration-time.Since(start), serveFailure)
+}
 
-	broker.Close()
-	return nil
+// RunUntil waits for remaining to pass and closes the broker, or closes it early and returns the error if the event read loop fails.
+func (broker *Broker) RunUntil(remaining time.Duration, serveFailure <-chan error) error {
+	defer broker.Close()
+
+	select {
+	case <-time.After(remaining):
+		return nil
+	case err := <-serveFailure:
+		return fmt.Errorf("event read loop: %w", err)
+	}
 }
 
 // Close ends every session and closes the sockets; later calls do nothing.

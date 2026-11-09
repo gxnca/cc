@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
@@ -259,6 +260,38 @@ func TestBroker_SubscriberSender_SkipsFilterCancelledDuringWindowWait(t *testing
 	if sent := fake.SentData(); len(sent) != 0 {
 		t.Fatalf("expected nothing sent after UNSUBSCRIBE, got %+v", sent)
 	}
+}
+
+// TestBroker_RunUntil proves the broker stops at the deadline without error and stops at once with the error if the read loop fails.
+func TestBroker_RunUntil(t *testing.T) {
+	readFailure := errors.New("read failed")
+
+	t.Run("deadline", func(t *testing.T) {
+		testBroker := createTestBroker()
+		if err := testBroker.RunUntil(5*time.Millisecond, make(chan error)); err != nil {
+			t.Fatalf("RunUntil = %v, want nil", err)
+		}
+		<-testBroker.Done
+	})
+
+	t.Run("read loop failure", func(t *testing.T) {
+		testBroker := createTestBroker()
+		serveFailure := make(chan error, 1)
+		serveFailure <- readFailure
+
+		finished := make(chan error, 1)
+		go func() { finished <- testBroker.RunUntil(time.Hour, serveFailure) }()
+
+		select {
+		case err := <-finished:
+			if !errors.Is(err, readFailure) {
+				t.Fatalf("RunUntil = %v, want the read failure", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("RunUntil kept running after the read loop failed")
+		}
+		<-testBroker.Done
+	})
 }
 
 // TestBroker_CheckEvictions verifies that unresponsive subscribers with pending

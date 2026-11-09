@@ -72,6 +72,44 @@ func loggedPublications(t *testing.T, path string) []string {
 	return publications
 }
 
+func TestPublishAndConfirmReportsReadLoopFailure(t *testing.T) {
+	readFailure := errors.New("read failed")
+	config := common.Config{Drain: 5 * time.Millisecond}
+
+	testCases := []struct {
+		name         string
+		sender       *fakeSender
+		serveFailure error
+		want         string
+	}{
+		{"read loop healthy", &fakeSender{pendingCounts: []int{0}}, nil, ""},
+		{"read loop failed", &fakeSender{pendingCounts: []int{1}}, readFailure, "event read loop: read failed"},
+		{"read loop failure outranks send failure", &fakeSender{failFromSend: 1, pendingCounts: []int{0}}, readFailure, "event read loop: read failed"},
+		{"send failure alone", &fakeSender{failFromSend: 1, pendingCounts: []int{0}}, nil, "send failed"},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			flows, _ := newTestPublisher(t, testCase.sender)
+			serveFailure := make(chan error, 1)
+			if testCase.serveFailure != nil {
+				serveFailure <- testCase.serveFailure
+			}
+
+			config.Publish = []common.Flow{{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 1, Rate: 100}}
+			err := flows.publishAndConfirm(config, serveFailure)
+
+			got := ""
+			if err != nil {
+				got = err.Error()
+			}
+			if got != testCase.want {
+				t.Fatalf("publishAndConfirm = %q, want %q", got, testCase.want)
+			}
+		})
+	}
+}
+
 func TestPublishAllSendsAndLogsEveryMessageOnce(t *testing.T) {
 	sender := &fakeSender{}
 	flows, path := newTestPublisher(t, sender)

@@ -59,7 +59,14 @@ func Run(id, configPath string) error {
 	})
 	defer connection.Close()
 
-	go connection.Serve(func(netip.AddrPort, protocol.Data) {})
+	serveFailure := make(chan error, 1)
+	go func() {
+		// Failure first, then Close: a Send unblocked by Close must find the real cause
+		if err := connection.Serve(func(netip.AddrPort, protocol.Data) {}); err != nil {
+			serveFailure <- err
+			connection.Close()
+		}
+	}()
 
 	control, brokerData, err := transport.Dial(config.BrokerControl, protocol.RolePublisher, id, connection)
 	if err != nil {
@@ -70,15 +77,28 @@ func Run(id, configPath string) error {
 	time.Sleep(config.StartAfter)
 
 	flows := flowPublisher{sender: connection, brokerData: brokerData, publicationLog: publicationLog}
-	if err := flows.publishAll(config.Publish); err != nil {
+	if err := flows.publishAndConfirm(config, serveFailure); err != nil {
 		return err
 	}
-
-	waitForConfirmation(connection, brokerData, config.Drain)
 
 	// Everything is already published, and the session ends with the process anyway
 	_ = protocol.WriteFrame(control, protocol.Bye{})
 	return nil
+}
+
+// publishAndConfirm publishes every flow and waits for the confirmations; a failed event read loop outranks any other error, since it is the cause.
+func (flows *flowPublisher) publishAndConfirm(config common.Config, serveFailure <-chan error) error {
+	publishError := flows.publishAll(config.Publish)
+	if publishError == nil {
+		waitForConfirmation(flows.sender, flows.brokerData, config.Drain)
+	}
+
+	select {
+	case err := <-serveFailure:
+		return fmt.Errorf("event read loop: %w", err)
+	default:
+		return publishError
+	}
 }
 
 // publishAll runs every flow at the same time and returns once all have finished.
