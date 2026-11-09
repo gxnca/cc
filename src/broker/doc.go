@@ -15,7 +15,8 @@
 // once, with the strongest matching qos capped at the publication's. Each
 // subscriber has its own unbounded queue and sender goroutine, so a frozen
 // subscriber delays only itself. Before each send the sender checks the
-// filter is still there, so nothing queued is sent after UNSUBSCRIBE. The
+// filter is still there, after waiting for its window, so nothing queued is
+// sent after UNSUBSCRIBE. A datagram already sent keeps being retransmitted. The
 // broker does not drop duplicates.
 //
 // # Eviction

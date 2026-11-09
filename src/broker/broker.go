@@ -17,6 +17,7 @@ import (
 type EventTransport interface {
 	AddPeer(peer netip.AddrPort)
 	RemovePeer(peer netip.AddrPort)
+	WaitForWindow(peer netip.AddrPort) error
 	Send(peer netip.AddrPort, data protocol.Data) error
 	Unacked(peer netip.AddrPort) (int, time.Time)
 	Close() error
@@ -138,19 +139,23 @@ func (b *Broker) Deliver(from netip.AddrPort, d protocol.Data) {
 	}
 }
 
-// SubscriberSender sends one subscriber's queued publications until its session closes.
-func (b *Broker) SubscriberSender(sub *SubscriberSession) {
+// SubscriberSender sends one subscriber's queued publications until its session closes; the filter check comes after the window wait, so an UNSUBSCRIBE during the wait counts.
+func (broker *Broker) SubscriberSender(subscriber *SubscriberSession) {
 	for {
-		d, ok := sub.Dequeue()
+		publication, ok := subscriber.Dequeue()
 		if !ok {
 			return
 		}
 
-		if _, subscribed := b.Trie.Match(d.Topic, d.QoS)[sub]; !subscribed {
+		if err := broker.Transport.WaitForWindow(subscriber.DataAddr); err != nil {
+			return
+		}
+
+		if _, subscribed := broker.Trie.Match(publication.Topic, publication.QoS)[subscriber]; !subscribed {
 			continue
 		}
 
-		if err := b.Transport.Send(sub.DataAddr, d); err != nil {
+		if err := broker.Transport.Send(subscriber.DataAddr, publication); err != nil {
 			return
 		}
 	}

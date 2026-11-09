@@ -15,6 +15,9 @@ type fakeTransport struct {
 	sent    []protocol.Data
 	unacked map[netip.AddrPort]unackedState
 	closed  bool
+
+	windowReached chan struct{} // closed when the next WaitForWindow starts
+	windowRelease chan struct{} // closing it ends that WaitForWindow
 }
 
 type unackedState struct {
@@ -40,6 +43,28 @@ func (fake *fakeTransport) Send(peer netip.AddrPort, data protocol.Data) error {
 		return errors.New("transport closed")
 	}
 	fake.sent = append(fake.sent, data)
+	return nil
+}
+
+// HoldNextWindowWait makes the next WaitForWindow block; it returns the channels described on the struct.
+func (fake *fakeTransport) HoldNextWindowWait() (reached, release chan struct{}) {
+	fake.mutex.Lock()
+	defer fake.mutex.Unlock()
+	fake.windowReached = make(chan struct{})
+	fake.windowRelease = make(chan struct{})
+	return fake.windowReached, fake.windowRelease
+}
+
+func (fake *fakeTransport) WaitForWindow(peer netip.AddrPort) error {
+	fake.mutex.Lock()
+	reached, release := fake.windowReached, fake.windowRelease
+	fake.windowReached, fake.windowRelease = nil, nil
+	fake.mutex.Unlock()
+
+	if reached != nil {
+		close(reached)
+		<-release
+	}
 	return nil
 }
 

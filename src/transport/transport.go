@@ -103,6 +103,31 @@ func (c *Conn) RemovePeer(p netip.AddrPort) {
 	}
 }
 
+// waitForSlot blocks until to has room in its window and returns its peer state; the caller holds connection.mu.
+func (connection *Conn) waitForSlot(to netip.AddrPort) (*peer, error) {
+	for {
+		if connection.closed {
+			return nil, net.ErrClosed
+		}
+		destination := connection.peers[to]
+		if destination == nil {
+			return nil, fmt.Errorf("transport: unknown peer %v", to)
+		}
+		if len(destination.pending) < connection.cfg.Window {
+			return destination, nil
+		}
+		connection.cond.Wait()
+	}
+}
+
+// WaitForWindow blocks until address has room in its window; it fails if the peer is removed or the Conn closes.
+func (connection *Conn) WaitForWindow(address netip.AddrPort) error {
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	_, err := connection.waitForSlot(norm(address))
+	return err
+}
+
 // Send sets publication.Seq to the next seq for to, blocks while to already has Window
 // unacked datagrams, sends and returns. The datagram is resent with the same
 // seq every RTO until its ACK arrives, its peer is removed or MaxRetries
@@ -112,18 +137,9 @@ func (connection *Conn) Send(to netip.AddrPort, publication protocol.Data) error
 	to = norm(to)
 	connection.mu.Lock()
 	defer connection.mu.Unlock()
-	var destination *peer
-	for {
-		if connection.closed {
-			return net.ErrClosed
-		}
-		if destination = connection.peers[to]; destination == nil {
-			return fmt.Errorf("transport: unknown peer %v", to)
-		}
-		if len(destination.pending) < connection.cfg.Window {
-			break
-		}
-		connection.cond.Wait()
+	destination, err := connection.waitForSlot(to)
+	if err != nil {
+		return err
 	}
 	publication.Seq = destination.next
 	encoded, err := publication.Encode()

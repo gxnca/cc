@@ -200,6 +200,38 @@ func TestBroker_SubscriberSender_SkipsCancelledFilter(t *testing.T) {
 	}
 }
 
+// TestBroker_SubscriberSender_SkipsFilterCancelledDuringWindowWait proves an UNSUBSCRIBE that lands while the sender waits for the window still stops the send.
+func TestBroker_SubscriberSender_SkipsFilterCancelledDuringWindowWait(t *testing.T) {
+	testBroker := createTestBroker()
+	fake := testBroker.Transport.(*fakeTransport)
+
+	sessionEnd, peerEnd := net.Pipe()
+	defer sessionEnd.Close()
+	defer peerEnd.Close()
+	subscriber := broker.NewSubscriberSession("sub1", sessionEnd, netip.MustParseAddrPort("127.0.0.1:9001"))
+	defer subscriber.Close()
+	testBroker.Trie.AddSubscription(subscriber, "north/*", protocol.G1)
+
+	reached, release := fake.HoldNextWindowWait()
+	subscriber.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/st1/temp"})
+	go testBroker.SubscriberSender(subscriber)
+
+	select {
+	case <-reached:
+	case <-time.After(300 * time.Millisecond):
+		close(release)
+		t.Fatalf("sender did not wait for the window before checking the filter, sent %+v", fake.SentData())
+	}
+
+	testBroker.Trie.RemoveSubscription(subscriber, "north/*")
+	close(release)
+	time.Sleep(30 * time.Millisecond)
+
+	if sent := fake.SentData(); len(sent) != 0 {
+		t.Fatalf("expected nothing sent after UNSUBSCRIBE, got %+v", sent)
+	}
+}
+
 // TestBroker_CheckEvictions verifies that unresponsive subscribers with pending
 // unacknowledged packets are evicted, while responsive ones are kept.
 func TestBroker_CheckEvictions(t *testing.T) {

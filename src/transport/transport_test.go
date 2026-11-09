@@ -201,6 +201,48 @@ func TestSendSurvivesFailedWrite(t *testing.T) {
 	}
 }
 
+// TestWaitForWindow proves the wait ends when an ACK frees the slot and fails when the peer goes away.
+func TestWaitForWindow(t *testing.T) {
+	socket, _ := listen(t)
+	silentPeerSocket, silentPeer := listen(t)
+	defer silentPeerSocket.Close()
+	connection := New(socket, Config{Window: 1, RTO: time.Second, MaxRetries: 3})
+	defer connection.Close()
+	connection.AddPeer(silentPeer)
+
+	if err := connection.WaitForWindow(silentPeer); err != nil {
+		t.Fatalf("empty window: %v", err)
+	}
+
+	publication := protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/s1/temp"}
+	waitResult := make(chan error, 1)
+	startWait := func() { go func() { waitResult <- connection.WaitForWindow(silentPeer) }() }
+
+	if err := connection.Send(silentPeer, publication); err != nil {
+		t.Fatal(err)
+	}
+	startWait()
+	select {
+	case err := <-waitResult:
+		t.Fatalf("full window: wait returned %v, want it to block", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	connection.ack(silentPeer, 0)
+	if err := <-waitResult; err != nil {
+		t.Fatalf("after ACK: %v", err)
+	}
+
+	if err := connection.Send(silentPeer, publication); err != nil {
+		t.Fatal(err)
+	}
+	startWait()
+	time.Sleep(10 * time.Millisecond)
+	connection.RemovePeer(silentPeer)
+	if err := <-waitResult; err == nil {
+		t.Fatal("after RemovePeer: wait returned nil, want an error")
+	}
+}
+
 func TestDial(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
