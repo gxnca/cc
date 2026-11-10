@@ -1,9 +1,9 @@
 #!/bin/bash
-# Runs the test scenarios locally, with broker1, pub1 and sub1 on loopback.
+# Runs the test scenarios locally, with broker1, pub1 and the scenario's subscribers on loopback.
 #
 #   test/run_scenario.sh <scenario>... | all
 #
-# Deletes bin/, starts the three roles together through run.sh, stops sub1 if the
+# Deletes bin/, starts every role together through run.sh, stops a subscriber if the
 # scenario asks for it, waits for everyone to finish and checks the results.
 # Output goes to /tmp/cc-tp2-test/<scenario>/, or to $CC_TEST_OUT if it is set.
 set -uo pipefail
@@ -11,9 +11,7 @@ set -uo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 scenarios_dir="$repo/test/scenarios"
 out_root="${CC_TEST_OUT:-/tmp/cc-tp2-test}"
-all_scenarios=(first-publication burst loss short-freeze long-freeze)
-roles=(broker1 pub1 sub1)
-declare -A role_kind=([broker1]=broker [pub1]=publisher [sub1]=subscriber)
+all_scenarios=(first-publication burst loss short-freeze long-freeze fan-out overlapping-filters independence g2-loss)
 
 now_ms() { date +%s%3N; }
 
@@ -25,6 +23,46 @@ seconds_ms() {
 	' "$1"
 }
 
+# role_kind ID: the run.sh role of an id like broker1, pub1 or sub3
+role_kind() {
+	case "$1" in
+	broker*) echo broker ;;
+	pub*) echo publisher ;;
+	sub*) echo subscriber ;;
+	esac
+}
+
+# subscription_args SUB_CONF PUB_CONF: the --filter and --g2 options for check_logs.sh, one per line.
+# A topic is G2 when the flow is qos=2 and so is the strongest filter of the subscriber that matches it.
+subscription_args() {
+	awk '
+		function matches(filter, topic) {
+			if (filter ~ /\/\*$/) return index(topic, substr(filter, 1, length(filter) - 1)) == 1
+			return filter == topic
+		}
+		{
+			equals = index($0, "=")
+			if (equals == 0) next
+			key = substr($0, 1, equals - 1)
+			gsub(/[ \t]/, "", key)
+			value = substr($0, equals + 1)
+			sub(/#.*/, "", value)
+			words = split(value, word, " ")
+			qos = 0
+			for (i = 2; i <= words; i++) if (word[i] ~ /^qos=/) qos = substr(word[i], 5) + 0
+		}
+		FILENAME == ARGV[1] && key == "subscribe" { filterQoS[word[1]] = qos; print "--filter"; print word[1] }
+		FILENAME == ARGV[2] && key == "publish" { flowQoS[word[1]] = qos }
+		END {
+			for (topic in flowQoS) {
+				strongest = 0
+				for (filter in filterQoS) if (matches(filter, topic) && filterQoS[filter] > strongest) strongest = filterQoS[filter]
+				if (strongest == 2 && flowQoS[topic] == 2) { print "--g2"; print topic }
+			}
+		}
+	' "$1" "$2"
+}
+
 run_one() {
 	local name=$1
 	local scenario_dir="$scenarios_dir/$name"
@@ -32,7 +70,7 @@ run_one() {
 		echo "unknown scenario: $name" >&2
 		return 2
 	fi
-	local description="" g2_topics="" freeze_after_lines="" freeze_seconds=""
+	local description="" freeze_subscriber="sub1" freeze_after_lines="" freeze_seconds="" max_delay_ms="" no_duplicates=""
 	source "$scenario_dir/scenario.env"
 
 	local out="$out_root/$name"
@@ -43,48 +81,57 @@ run_one() {
 		echo "    lo: $(tc qdisc show dev lo | grep netem)"
 	fi
 
+	local subscribers=() file
+	for file in "$scenario_dir"/sub*.conf; do
+		subscribers+=("$(basename "$file" .conf)")
+	done
+	local roles=(broker1 pub1 "${subscribers[@]}")
+
 	# The configs have CORE addresses, so we use copies pointing to 127.0.0.1 and logging to $out
 	local role
 	for role in "${roles[@]}"; do
 		sed -e 's/10\.0\.3\.20/127.0.0.1/g' -e "s|/tmp/tp2/|$out/|" "$scenario_dir/$role.conf" >"$out/$role.conf"
 	done
-	local broker_duration_ms sub_duration_ms evict_after_ms
-	broker_duration_ms=$(seconds_ms "$out/broker1.conf" duration)
-	sub_duration_ms=$(seconds_ms "$out/sub1.conf" duration)
+	local evict_after_ms longest_ms=0
+	local -A duration_ms
 	evict_after_ms=$(seconds_ms "$out/broker1.conf" evict_after)
+	for role in broker1 "${subscribers[@]}"; do
+		duration_ms[$role]=$(seconds_ms "$out/$role.conf" duration)
+		[ "${duration_ms[$role]}" -le "$longest_ms" ] || longest_ms=${duration_ms[$role]}
+	done
 
-	# Like the test bench: no binary yet, all three at the same time, from another folder
+	# Like the test bench: no binary yet, everyone at the same time, from another folder
 	rm -rf "$repo/bin"
 	cd "$out" || return 2
 	local -A pid started_ms ended_ms exit_code
 	for role in "${roles[@]}"; do
 		started_ms[$role]=$(now_ms)
-		"$repo/run.sh" "${role_kind[$role]}" --id "$role" --config "$out/$role.conf" >"$out/$role.stderr" 2>&1 &
+		"$repo/run.sh" "$(role_kind "$role")" --id "$role" --config "$out/$role.conf" >"$out/$role.stderr" 2>&1 &
 		pid[$role]=$!
 	done
 
-	# run.sh uses exec, so once sub1 is logging its pid is the subscriber itself
+	# run.sh uses exec, so once the subscriber is logging its pid is the subscriber itself
 	local freezer=""
 	if [ -n "$freeze_seconds" ]; then
 		(
+			frozen_log="$out/$freeze_subscriber.log"
 			give_up=$(($(now_ms) + 60000))
-			until [ -f "$out/sub1.log" ] && [ "$(wc -l <"$out/sub1.log")" -ge "$freeze_after_lines" ]; do
+			until [ -f "$frozen_log" ] && [ "$(wc -l <"$frozen_log")" -ge "$freeze_after_lines" ]; do
 				[ "$(now_ms)" -lt "$give_up" ] || exit 0
 				sleep 0.05
 			done
 			now_ms >"$out/freeze_start_ms"
-			kill -STOP "${pid[sub1]}"
+			kill -STOP "${pid[$freeze_subscriber]}"
 			sleep "$freeze_seconds"
-			kill -CONT "${pid[sub1]}"
+			kill -CONT "${pid[$freeze_subscriber]}"
 		) &
 		freezer=$!
 	fi
 
 	# Kill anything still running 60 s after the longest duration (stderr hidden to avoid a "Terminated" message)
-	local limit_seconds=$(((broker_duration_ms > sub_duration_ms ? broker_duration_ms : sub_duration_ms) / 1000 + 60))
 	(
-		sleep "$limit_seconds"
-		kill -CONT "${pid[sub1]}"
+		sleep $((longest_ms / 1000 + 60))
+		kill -CONT "${pid[@]}"
 		kill -KILL "${pid[@]}"
 	) 2>/dev/null &
 	local watchdog=$!
@@ -120,28 +167,34 @@ run_one() {
 		elapsed_ms=$((ended_ms[$role] - started_ms[$role]))
 		printf "    %-8s exit %-3s after %6.1f s\n" "$role" "${exit_code[$role]}" "$(awk -v ms="$elapsed_ms" 'BEGIN { print ms / 1000 }')"
 		[ "${exit_code[$role]}" -eq 0 ] || failures+=("$role exited with ${exit_code[$role]} (137 means it was killed)")
-	done
-	# Our times include the build, so we can only check they did not finish too early
-	[ $((ended_ms[broker1] - started_ms[broker1])) -ge "$broker_duration_ms" ] || failures+=("broker1 exited before its duration")
-	[ $((ended_ms[sub1] - started_ms[sub1])) -ge "$sub_duration_ms" ] || failures+=("sub1 exited before its duration")
-
-	local check_args=()
-	local topic
-	for topic in $g2_topics; do
-		check_args+=(--g2 "$topic")
-	done
-	if [ -n "$freeze_seconds" ]; then
-		if [ ! -f "$out/freeze_start_ms" ]; then
-			failures+=("sub1 never logged $freeze_after_lines lines, so it was never stopped")
-		elif [ $((freeze_seconds * 1000)) -gt "$evict_after_ms" ]; then
-			# sub1 should be evicted about evict_after after the freeze; we give it one extra second
-			check_args+=(--cutoff $(($(cat "$out/freeze_start_ms") + evict_after_ms + 1000)))
+		# Our times include the build, so we can only check they did not finish too early
+		if [ -n "${duration_ms[$role]:-}" ] && [ "$elapsed_ms" -lt "${duration_ms[$role]}" ]; then
+			failures+=("$role exited before its duration")
 		fi
+	done
+
+	if [ -n "$freeze_seconds" ] && [ ! -f "$out/freeze_start_ms" ]; then
+		failures+=("$freeze_subscriber never logged $freeze_after_lines lines, so it was never stopped")
 	fi
-	"$repo/test/check_logs.sh" "${check_args[@]}" "$out/pub1.log" "$out/sub1.log" >"$out/check.txt"
-	local check_status=$?
-	sed 's/^/    /' "$out/check.txt"
-	[ "$check_status" -eq 0 ] || failures+=("log check failed")
+
+	local subscriber check_args check_status
+	for subscriber in "${subscribers[@]}"; do
+		mapfile -t check_args < <(subscription_args "$out/$subscriber.conf" "$out/pub1.conf")
+		[ -z "$no_duplicates" ] || check_args+=(--no-duplicates)
+		if [ -n "$freeze_seconds" ] && [ "$subscriber" = "$freeze_subscriber" ]; then
+			if [ -f "$out/freeze_start_ms" ] && [ $((freeze_seconds * 1000)) -gt "$evict_after_ms" ]; then
+				# It should be evicted about evict_after after the freeze; we give it one extra second
+				check_args+=(--cutoff $(($(cat "$out/freeze_start_ms") + evict_after_ms + 1000)))
+			fi
+		elif [ -n "$max_delay_ms" ]; then
+			check_args+=(--max-delay "$max_delay_ms")
+		fi
+		echo "    -- $subscriber"
+		"$repo/test/check_logs.sh" "${check_args[@]}" "$out/pub1.log" "$out/$subscriber.log" >"$out/$subscriber.check.txt"
+		check_status=$?
+		sed 's/^/       /' "$out/$subscriber.check.txt"
+		[ "$check_status" -eq 0 ] || failures+=("log check failed for $subscriber")
+	done
 
 	if [ ${#failures[@]} -eq 0 ]; then
 		echo "PASS $name   (logs and stderr in $out)"
