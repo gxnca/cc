@@ -30,6 +30,8 @@ func encodeEvent(event Event) ([]byte, error) {
 		return event.Encode()
 	case Ack:
 		return event.Encode(), nil
+	case Bundle:
+		return event.Encode()
 	}
 	return nil, fmt.Errorf("unknown event %T", event)
 }
@@ -105,7 +107,8 @@ func TestEventDecodeMalformed(t *testing.T) {
 	}
 	malformedDatagrams := map[string][]byte{
 		"unknown type 0":            {0x00},
-		"unknown type 3, ACK-sized": {0x30, 0, 0, 0, 3},
+		"bundle too short":          {0x30, 0, 0, 0, 3},
+		"unknown type 4, ACK-sized": {0x40, 0, 0, 0, 3},
 		"highest type 15":           {0xF0, 0, 0, 0, 3},
 		"topic_len past the end":    withByte(9, 28),
 		"topic_len claims 255":      {0x10, 0, 0, 0, 1, 0, 0, 0, 1, 0xFF},
@@ -173,5 +176,111 @@ func TestDataEncodeLimits(t *testing.T) {
 				t.Errorf("Encode = %d bytes, want an error", len(encoded))
 			}
 		})
+	}
+}
+
+func TestBundleEncodeDecode(t *testing.T) {
+	bundle := Bundle{
+		Seq: 42,
+		Items: []Data{
+			{QoS: G1, Seq: 42, MsgID: 101, Topic: "sensor/temp", Payload: []byte("23.4")},
+			{QoS: G2, Seq: 42, MsgID: 102, Topic: "sensor/humidity", Payload: []byte("65.2")},
+			{QoS: G1, Seq: 42, MsgID: 103, Topic: "a/b/c", Payload: []byte{}},
+		},
+	}
+
+	encoded, err := bundle.Encode()
+	if err != nil {
+		t.Fatalf("bundle.Encode(): %v", err)
+	}
+
+	event, err := DecodeEvent(encoded)
+	if err != nil {
+		t.Fatalf("DecodeEvent(bundle): %v", err)
+	}
+
+	decodedBundle, ok := event.(Bundle)
+	if !ok {
+		t.Fatalf("expected Bundle, got %T", event)
+	}
+
+	if decodedBundle.Seq != bundle.Seq {
+		t.Errorf("Seq = %d, want %d", decodedBundle.Seq, bundle.Seq)
+	}
+
+	if len(decodedBundle.Items) != len(bundle.Items) {
+		t.Fatalf("len(Items) = %d, want %d", len(decodedBundle.Items), len(bundle.Items))
+	}
+
+	for i, want := range bundle.Items {
+		got := decodedBundle.Items[i]
+		if got.QoS != want.QoS || got.MsgID != want.MsgID || got.Topic != want.Topic || !bytes.Equal(got.Payload, want.Payload) {
+			t.Errorf("item %d: got %+v, want %+v", i, got, want)
+		}
+	}
+}
+
+func TestBundleMalformed(t *testing.T) {
+	bundle := Bundle{
+		Seq: 10,
+		Items: []Data{
+			{QoS: G1, Seq: 10, MsgID: 1, Topic: "t", Payload: []byte("p")},
+		},
+	}
+	encoded, err := bundle.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Truncate at every single byte offset
+	for l := 0; l < len(encoded); l++ {
+		t.Run(fmt.Sprintf("truncated at %d", l), func(t *testing.T) {
+			_, err := DecodeEvent(encoded[:l])
+			if !errors.Is(err, ErrMalformed) {
+				t.Errorf("expected ErrMalformed, got %v", err)
+			}
+		})
+	}
+
+	// Trailing byte
+	t.Run("trailing byte", func(t *testing.T) {
+		_, err := DecodeEvent(append(bytes.Clone(encoded), 0xFF))
+		if !errors.Is(err, ErrMalformed) {
+			t.Errorf("expected ErrMalformed on trailing bytes, got %v", err)
+		}
+	})
+
+	// Invalid QoS inside record
+	t.Run("invalid record QoS", func(t *testing.T) {
+		corrupted := bytes.Clone(encoded)
+		corrupted[7] = 0 // QoS byte is at offset 7
+		_, err := DecodeEvent(corrupted)
+		if !errors.Is(err, ErrMalformed) {
+			t.Errorf("expected ErrMalformed on invalid QoS, got %v", err)
+		}
+	})
+}
+
+func TestBundleEncodeLimits(t *testing.T) {
+	// Invalid QoS in item
+	bInvalidQoS := Bundle{
+		Seq: 1,
+		Items: []Data{
+			{QoS: QoS(0), MsgID: 1, Topic: "t", Payload: []byte("p")},
+		},
+	}
+	if _, err := bInvalidQoS.Encode(); err == nil {
+		t.Error("expected error for invalid QoS in item")
+	}
+
+	// Oversized topic
+	bOversizedTopic := Bundle{
+		Seq: 1,
+		Items: []Data{
+			{QoS: G1, MsgID: 1, Topic: strings.Repeat("a", 256), Payload: []byte("p")},
+		},
+	}
+	if _, err := bOversizedTopic.Encode(); err == nil {
+		t.Error("expected error for oversized topic")
 	}
 }

@@ -90,10 +90,18 @@ func (t *Trie) Match(topic string, pubQoS protocol.QoS) map[*SubscriberSession]p
 	defer t.mu.RUnlock()
 
 	matches := make(map[*SubscriberSession]protocol.QoS)
-	parts := strings.Split(topic, "/")
 	current := t.root
+	remaining := topic
 
-	for _, part := range parts {
+	for remaining != "" {
+		part := remaining
+		if idx := strings.IndexByte(remaining, '/'); idx >= 0 {
+			part = remaining[:idx]
+			remaining = remaining[idx+1:]
+		} else {
+			remaining = ""
+		}
+
 		child, ok := current.Children[part]
 		if !ok {
 			break
@@ -112,4 +120,35 @@ func (t *Trie) Match(topic string, pubQoS protocol.QoS) map[*SubscriberSession]p
 	}
 
 	return matches
+}
+
+// IsSubscribed reports whether sub has at least one active filter matching topic, without allocating a map.
+func (t *Trie) IsSubscribed(sub *SubscriberSession, topic string) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	current := t.root
+	remaining := topic
+
+	for remaining != "" {
+		part := remaining
+		if idx := strings.IndexByte(remaining, '/'); idx >= 0 {
+			part = remaining[:idx]
+			remaining = remaining[idx+1:]
+		} else {
+			remaining = ""
+		}
+
+		child, ok := current.Children[part]
+		if !ok {
+			return false
+		}
+		current = child
+
+		if _, exists := current.Subs[sub]; exists {
+			return true
+		}
+	}
+
+	return false
 }

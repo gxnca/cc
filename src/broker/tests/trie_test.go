@@ -217,3 +217,40 @@ func TestTrie_Concurrency(t *testing.T) {
 
 	wg.Wait()
 }
+
+// TestTrie_IsSubscribed verifies fast boolean subscription check.
+func TestTrie_IsSubscribed(t *testing.T) {
+	trie := broker.NewTrie()
+	sub1, clean1 := createDummySub("sub1")
+	defer clean1()
+	sub2, clean2 := createDummySub("sub2")
+	defer clean2()
+
+	trie.AddSubscription(sub1, "north/*", protocol.G1)
+	trie.AddSubscription(sub2, "north/station1/temp", protocol.G2)
+
+	// sub1 matches via wildcard
+	if !trie.IsSubscribed(sub1, "north/station1/temp") {
+		t.Fatalf("expected sub1 to be subscribed via wildcard")
+	}
+	if !trie.IsSubscribed(sub1, "north/station2/humidity") {
+		t.Fatalf("expected sub1 to be subscribed to station2 via wildcard")
+	}
+	if trie.IsSubscribed(sub1, "south/station1/temp") {
+		t.Fatalf("expected sub1 to NOT be subscribed to south")
+	}
+
+	// sub2 matches exact only
+	if !trie.IsSubscribed(sub2, "north/station1/temp") {
+		t.Fatalf("expected sub2 to be subscribed to exact topic")
+	}
+	if trie.IsSubscribed(sub2, "north/station1/humidity") {
+		t.Fatalf("expected sub2 to NOT be subscribed to humidity")
+	}
+
+	// After removing sub2
+	trie.RemoveSubscription(sub2, "north/station1/temp")
+	if trie.IsSubscribed(sub2, "north/station1/temp") {
+		t.Fatalf("expected sub2 to NOT be subscribed after removal")
+	}
+}

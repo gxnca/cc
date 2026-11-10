@@ -8,13 +8,15 @@ import (
 
 // EventCast message types, 1..15; they are wire values, so never renumber them.
 const (
-	typeData uint8 = 1
-	typeAck  uint8 = 2
+	typeData   uint8 = 1
+	typeAck    uint8 = 2
+	typeBundle uint8 = 3
 )
 
 const (
-	dataHeaderLength = 10
-	ackLength        = 5
+	dataHeaderLength   = 10
+	ackLength          = 5
+	bundleHeaderLength = 7 // 1 byte type + 4 bytes seq + 2 bytes count
 	// maxDatagramLength is the largest UDP payload over IPv4 (65535 - 20 IP - 8 UDP).
 	maxDatagramLength = 65507
 )
@@ -38,8 +40,16 @@ type Ack struct {
 	Seq uint32
 }
 
-func (Data) isEvent() {}
-func (Ack) isEvent()  {}
+// Bundle carries multiple publications in a single datagram.
+// Seq is the transport sequence number for the entire bundle.
+type Bundle struct {
+	Seq   uint32
+	Items []Data
+}
+
+func (Data) isEvent()   {}
+func (Ack) isEvent()    {}
+func (Bundle) isEvent() {}
 
 // Encode builds the DATA datagram; it fails for an invalid QoS, a topic over 255 bytes or a datagram too big for UDP.
 func (data Data) Encode() ([]byte, error) {
@@ -74,7 +84,46 @@ func (ack Ack) Encode() []byte {
 	return binary.BigEndian.AppendUint32(datagram, ack.Seq)
 }
 
-// DecodeEvent parses one datagram into Data or Ack, copying out of datagram so the caller can reuse it.
+// Encode builds the BUNDLE datagram; it fails for an invalid QoS, a topic over 255 bytes or a datagram too big for UDP.
+func (bundle Bundle) Encode() ([]byte, error) {
+	if len(bundle.Items) > 65535 {
+		return nil, fmt.Errorf("protocol: BUNDLE has %d items, max 65535", len(bundle.Items))
+	}
+	datagramLength := bundleHeaderLength
+	for _, item := range bundle.Items {
+		if !item.QoS.valid() {
+			return nil, fmt.Errorf("protocol: BUNDLE item with invalid qos %d", item.QoS)
+		}
+		if len(item.Topic) > 255 {
+			return nil, fmt.Errorf("protocol: BUNDLE item topic length %d, max 255", len(item.Topic))
+		}
+		if len(item.Payload) > 65535 {
+			return nil, fmt.Errorf("protocol: BUNDLE item payload length %d, max 65535", len(item.Payload))
+		}
+		datagramLength += 8 + len(item.Topic) + len(item.Payload)
+	}
+	if datagramLength > maxDatagramLength {
+		return nil, fmt.Errorf("protocol: BUNDLE of %d bytes, max %d", datagramLength, maxDatagramLength)
+	}
+
+	datagram := make([]byte, 0, datagramLength)
+	datagram = append(datagram, packTypeByte(typeBundle, noRole, noQoS))
+	datagram = binary.BigEndian.AppendUint32(datagram, bundle.Seq)
+	datagram = binary.BigEndian.AppendUint16(datagram, uint16(len(bundle.Items)))
+
+	for _, item := range bundle.Items {
+		datagram = append(datagram, byte(item.QoS))
+		datagram = binary.BigEndian.AppendUint32(datagram, item.MsgID)
+		datagram = append(datagram, byte(len(item.Topic)))
+		datagram = append(datagram, item.Topic...)
+		datagram = binary.BigEndian.AppendUint16(datagram, uint16(len(item.Payload)))
+		datagram = append(datagram, item.Payload...)
+	}
+
+	return datagram, nil
+}
+
+// DecodeEvent parses one datagram into Data, Ack or Bundle, copying out of datagram so the caller can reuse it.
 func DecodeEvent(datagram []byte) (Event, error) {
 	if len(datagram) == 0 {
 		return nil, malformed("empty datagram")
@@ -90,6 +139,8 @@ func DecodeEvent(datagram []byte) (Event, error) {
 		}
 
 		return Ack{Seq: binary.BigEndian.Uint32(datagram[1:5])}, nil
+	case typeBundle:
+		return decodeBundle(datagram)
 	default:
 		return nil, malformed("unknown EventCast type %d", messageType)
 	}
@@ -112,5 +163,64 @@ func decodeData(qos QoS, datagram []byte) (Event, error) {
 		MsgID:   binary.BigEndian.Uint32(datagram[5:9]),
 		Topic:   string(datagram[dataHeaderLength:topicEnd]),
 		Payload: bytes.Clone(datagram[topicEnd:]),
+	}, nil
+}
+
+// decodeBundle unpacks a BUNDLE datagram into a Bundle containing multiple Data publications.
+func decodeBundle(datagram []byte) (Event, error) {
+	if len(datagram) < bundleHeaderLength {
+		return nil, malformed("BUNDLE of %d bytes, need at least %d", len(datagram), bundleHeaderLength)
+	}
+
+	seq := binary.BigEndian.Uint32(datagram[1:5])
+	count := int(binary.BigEndian.Uint16(datagram[5:7]))
+	items := make([]Data, 0, count)
+
+	offset := bundleHeaderLength
+	for i := range count {
+		// Minimum record header: 1 (QoS) + 4 (MsgID) + 1 (TopicLen) = 6 bytes
+		if offset+6 > len(datagram) {
+			return nil, malformed("BUNDLE record %d starts beyond datagram end at offset %d of %d", i, offset, len(datagram))
+		}
+
+		qos := QoS(datagram[offset])
+		if !qos.valid() {
+			return nil, malformed("BUNDLE record %d invalid qos %d", i, qos)
+		}
+		msgID := binary.BigEndian.Uint32(datagram[offset+1 : offset+5])
+		topicLen := int(datagram[offset+5])
+		offset += 6
+
+		if offset+topicLen+2 > len(datagram) {
+			return nil, malformed("BUNDLE record %d topic/payload header beyond datagram end", i)
+		}
+		topic := string(datagram[offset : offset+topicLen])
+		offset += topicLen
+
+		payloadLen := int(binary.BigEndian.Uint16(datagram[offset : offset+2]))
+		offset += 2
+
+		if offset+payloadLen > len(datagram) {
+			return nil, malformed("BUNDLE record %d payload ends at %d of %d", i, offset+payloadLen, len(datagram))
+		}
+		payload := bytes.Clone(datagram[offset : offset+payloadLen])
+		offset += payloadLen
+
+		items = append(items, Data{
+			QoS:     qos,
+			Seq:     seq,
+			MsgID:   msgID,
+			Topic:   topic,
+			Payload: payload,
+		})
+	}
+
+	if offset != len(datagram) {
+		return nil, malformed("BUNDLE has %d trailing bytes after %d records", len(datagram)-offset, count)
+	}
+
+	return Bundle{
+		Seq:   seq,
+		Items: items,
 	}, nil
 }

@@ -208,6 +208,57 @@ func TestBroker_SubscriberSender_SkipsFilterCancelledDuringWindowWait(t *testing
 	}
 }
 
+// TestBroker_SubscriberSender_Bundling verifies that multiple publications waiting
+// during a window pause are bundled into a single batch transmission.
+func TestBroker_SubscriberSender_Bundling(t *testing.T) {
+	testBroker := createTestBroker()
+	fake := testBroker.Transport.(*fakeTransport)
+
+	sessionEnd, peerEnd := net.Pipe()
+	defer sessionEnd.Close()
+	defer peerEnd.Close()
+	subscriber := broker.NewSubscriberSession("subBundle", sessionEnd, netip.MustParseAddrPort("127.0.0.1:9001"))
+	defer subscriber.Close()
+	testBroker.Trie.AddSubscription(subscriber, "metrics/*", protocol.G1)
+
+	// Hold the transport window so the sender blocks after dequeuing the first item
+	reached, release := fake.HoldNextWindowWait()
+
+	// Enqueue 4 items
+	for i := uint32(1); i <= 4; i++ {
+		subscriber.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: i, Topic: "metrics/temp"})
+	}
+
+	go testBroker.SubscriberSender(subscriber)
+
+	select {
+	case <-reached:
+	case <-time.After(300 * time.Millisecond):
+		close(release)
+		t.Fatal("sender did not reach window wait")
+	}
+
+	// While blocked, enqueue 1 more item
+	subscriber.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: 5, Topic: "metrics/temp"})
+
+	// Unblock window
+	close(release)
+	time.Sleep(50 * time.Millisecond)
+
+	batches := fake.SentBatches()
+	if len(batches) != 1 {
+		t.Fatalf("expected 1 bundled batch, got %d batches: %+v", len(batches), batches)
+	}
+	if len(batches[0]) != 5 {
+		t.Fatalf("expected 5 items bundled together in the single batch, got %d", len(batches[0]))
+	}
+	for i, item := range batches[0] {
+		if item.MsgID != uint32(i+1) {
+			t.Errorf("batch[%d].MsgID = %d, want %d", i, item.MsgID, i+1)
+		}
+	}
+}
+
 // TestBroker_RunUntil proves the broker stops at the deadline without error and stops at once with the error if the read loop fails.
 func TestBroker_RunUntil(t *testing.T) {
 	readFailure := errors.New("read failed")

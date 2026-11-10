@@ -13,6 +13,7 @@ import (
 type fakeTransport struct {
 	mutex   sync.Mutex
 	sent    []protocol.Data
+	batches [][]protocol.Data
 	unacked map[netip.AddrPort]unackedState
 	closed  bool
 
@@ -34,15 +35,23 @@ func (fake *fakeTransport) RemovePeer(peer netip.AddrPort) {}
 
 // Send encodes like the real transport, so invalid datagrams fail here too.
 func (fake *fakeTransport) Send(peer netip.AddrPort, data protocol.Data) error {
-	if _, err := data.Encode(); err != nil {
-		return err
+	return fake.SendBatch(peer, []protocol.Data{data})
+}
+
+// SendBatch records the batch and appends individual items to sent.
+func (fake *fakeTransport) SendBatch(peer netip.AddrPort, batch []protocol.Data) error {
+	for _, item := range batch {
+		if _, err := item.Encode(); err != nil {
+			return err
+		}
 	}
 	fake.mutex.Lock()
 	defer fake.mutex.Unlock()
 	if fake.closed {
 		return errors.New("transport closed")
 	}
-	fake.sent = append(fake.sent, data)
+	fake.sent = append(fake.sent, batch...)
+	fake.batches = append(fake.batches, append([]protocol.Data(nil), batch...))
 	return nil
 }
 
@@ -87,6 +96,17 @@ func (fake *fakeTransport) SentData() []protocol.Data {
 	fake.mutex.Lock()
 	defer fake.mutex.Unlock()
 	return append([]protocol.Data(nil), fake.sent...)
+}
+
+// SentBatches returns a copy of every batch sent so far.
+func (fake *fakeTransport) SentBatches() [][]protocol.Data {
+	fake.mutex.Lock()
+	defer fake.mutex.Unlock()
+	copied := make([][]protocol.Data, len(fake.batches))
+	for i, b := range fake.batches {
+		copied[i] = append([]protocol.Data(nil), b...)
+	}
+	return copied
 }
 
 // SetUnacked sets what Unacked reports for peer.

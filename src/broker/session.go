@@ -86,6 +86,69 @@ func (s *SubscriberSession) Dequeue() (protocol.Data, bool) {
 	return next, true
 }
 
+// DrainQueue takes 'first' and appends any subsequent queued publications that fit within maxBytes.
+func (s *SubscriberSession) DrainQueue(first protocol.Data, maxBytes int) []protocol.Data {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	totalBytes := 7 + 8 + len(first.Topic) + len(first.Payload)
+	batch := []protocol.Data{first}
+
+	var count int
+	for _, item := range s.queue {
+		itemBytes := 8 + len(item.Topic) + len(item.Payload)
+		if totalBytes+itemBytes > maxBytes {
+			break
+		}
+		totalBytes += itemBytes
+		count++
+	}
+
+	if count > 0 {
+		batch = append(batch, s.queue[:count]...)
+		for i := 0; i < count; i++ {
+			s.queue[i] = protocol.Data{} // lets the payload be freed while the queue lives on
+		}
+		s.queue = s.queue[count:]
+	}
+
+	return batch
+}
+
+// DequeueBatch blocks until at least one publication is queued, then returns
+// as many queued publications as fit within maxBytes (preserving order).
+// It returns false once the session is closed.
+func (s *SubscriberSession) DequeueBatch(maxBytes int) ([]protocol.Data, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for len(s.queue) == 0 && !s.closed {
+		s.queueChanged.Wait()
+	}
+	if s.closed {
+		return nil, false
+	}
+
+	totalBytes := 7 // bundle header
+	var count int
+	for _, item := range s.queue {
+		itemBytes := 8 + len(item.Topic) + len(item.Payload)
+		if count > 0 && totalBytes+itemBytes > maxBytes {
+			break
+		}
+		totalBytes += itemBytes
+		count++
+	}
+
+	batch := make([]protocol.Data, count)
+	copy(batch, s.queue[:count])
+	for i := 0; i < count; i++ {
+		s.queue[i] = protocol.Data{}
+	}
+	s.queue = s.queue[count:]
+	return batch, true
+}
+
 // Close closes the TCP connection and discards the queue; later calls do nothing.
 func (s *SubscriberSession) Close() error {
 	s.mu.Lock()
