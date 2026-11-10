@@ -106,31 +106,31 @@ func (broker *Broker) RunUntil(remaining time.Duration, serveFailure <-chan erro
 }
 
 // Close ends every session and closes the sockets; later calls do nothing.
-func (b *Broker) Close() {
+func (broker *Broker) Close() {
 	select {
-	case <-b.Done:
+	case <-broker.Done:
 		return
 	default:
-		close(b.Done)
+		close(broker.Done)
 	}
 
-	if b.TCPListener != nil {
-		_ = b.TCPListener.Close()
+	if broker.TCPListener != nil {
+		_ = broker.TCPListener.Close()
 	}
 
-	b.Mu.Lock()
-	for _, sub := range b.Subscribers {
-		_ = sub.Close()
+	broker.Mu.Lock()
+	for _, subscriber := range broker.Subscribers {
+		_ = subscriber.Close()
 	}
-	for _, pub := range b.PubSessions {
-		if pub.TCPConn != nil {
-			_ = pub.TCPConn.Close()
+	for _, publisher := range broker.PubSessions {
+		if publisher.TCPConn != nil {
+			_ = publisher.TCPConn.Close()
 		}
 	}
-	b.Mu.Unlock()
+	broker.Mu.Unlock()
 
-	if b.Transport != nil {
-		_ = b.Transport.Close()
+	if broker.Transport != nil {
+		_ = broker.Transport.Close()
 	}
 }
 
@@ -140,12 +140,7 @@ func (broker *Broker) Deliver(from netip.AddrPort, publication protocol.Data) {
 		return
 	}
 
-	matches := broker.Trie.Match(publication.Topic, publication.QoS)
-	if len(matches) == 0 {
-		return
-	}
-
-	for subscriber, effectiveQoS := range matches {
+	for subscriber, effectiveQoS := range broker.Trie.Match(publication.Topic, publication.QoS) {
 		delivery := publication
 		delivery.QoS = effectiveQoS
 		subscriber.Enqueue(delivery)
@@ -188,16 +183,16 @@ func (broker *Broker) SubscriberSender(subscriber *SubscriberSession) {
 }
 
 // EvictionLoop runs CheckEvictions every 100 ms until Close.
-func (b *Broker) EvictionLoop() {
+func (broker *Broker) EvictionLoop() {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-b.Done:
+		case <-broker.Done:
 			return
 		case <-ticker.C:
-			b.CheckEvictions()
+			broker.CheckEvictions()
 		}
 	}
 }

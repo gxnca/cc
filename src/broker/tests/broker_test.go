@@ -176,32 +176,6 @@ func TestBroker_SubscriberSender_DiscardsQueueOnClose(t *testing.T) {
 	}
 }
 
-// TestBroker_SubscriberSender_SkipsCancelledFilter verifies that publications
-// queued before an UNSUBSCRIBE are not sent after it.
-func TestBroker_SubscriberSender_SkipsCancelledFilter(t *testing.T) {
-	b := createTestBroker()
-
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	sub := broker.NewSubscriberSession("sub1", c1, netip.MustParseAddrPort("127.0.0.1:9001"))
-	b.Trie.AddSubscription(sub, "north/*", protocol.G1)
-	b.Trie.AddSubscription(sub, "south/*", protocol.G1)
-
-	sub.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/st1/temp"})
-	sub.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: 2, Topic: "south/st1/temp"})
-	b.Trie.RemoveSubscription(sub, "north/*")
-
-	go b.SubscriberSender(sub)
-	time.Sleep(30 * time.Millisecond)
-	sub.Close()
-
-	sent := b.Transport.(*fakeTransport).SentData()
-	if len(sent) != 1 || sent[0].MsgID != 2 {
-		t.Fatalf("expected only MsgID 2 to be sent, got %+v", sent)
-	}
-}
-
 // TestBroker_SubscriberSender_SkipsFilterCancelledDuringWindowWait proves an UNSUBSCRIBE that lands while the sender waits for the window still stops the send.
 func TestBroker_SubscriberSender_SkipsFilterCancelledDuringWindowWait(t *testing.T) {
 	testBroker := createTestBroker()

@@ -45,39 +45,41 @@ type pending struct {
 	timer    *time.Timer
 }
 
-func (p *peer) stop() {
-	for _, pd := range p.pending {
-		pd.timer.Stop()
+func (destination *peer) stop() {
+	for _, waitingDatagram := range destination.pending {
+		waitingDatagram.timer.Stop()
 	}
-	clear(p.pending)
+	clear(destination.pending)
 }
 
 // norm unmaps ::ffff:a.b.c.d so a dual-stack socket's source addresses match
 // the IPv4 addresses passed to AddPeer.
-func norm(p netip.AddrPort) netip.AddrPort {
-	return netip.AddrPortFrom(p.Addr().Unmap(), p.Port())
+func norm(address netip.AddrPort) netip.AddrPort {
+	return netip.AddrPortFrom(address.Addr().Unmap(), address.Port())
 }
 
-// New takes over pc, the process's UDP socket; taking a PacketConn lets tests pass NewLossy.
+// New takes over pc, the process's UDP socket; taking a PacketConn lets tests inject loss.
 func New(pc net.PacketConn, cfg Config) *Conn {
-	c := &Conn{pc: pc, cfg: cfg, peers: map[netip.AddrPort]*peer{}}
-	c.cond = sync.NewCond(&c.mu)
-	return c
+	connection := &Conn{pc: pc, cfg: cfg, peers: map[netip.AddrPort]*peer{}}
+	connection.cond = sync.NewCond(&connection.mu)
+	return connection
 }
 
 // LocalPort returns the UDP port announced in HELLO.
-func (c *Conn) LocalPort() uint16 { return uint16(c.pc.LocalAddr().(*net.UDPAddr).Port) }
+func (connection *Conn) LocalPort() uint16 {
+	return uint16(connection.pc.LocalAddr().(*net.UDPAddr).Port)
+}
 
 // Close stops retransmissions, unblocks Send and makes Serve return.
-func (c *Conn) Close() error {
-	c.mu.Lock()
-	c.closed = true
-	for _, p := range c.peers {
-		p.stop()
+func (connection *Conn) Close() error {
+	connection.mu.Lock()
+	connection.closed = true
+	for _, destination := range connection.peers {
+		destination.stop()
 	}
-	c.cond.Broadcast()
-	c.mu.Unlock()
-	return c.pc.Close()
+	connection.cond.Broadcast()
+	connection.mu.Unlock()
+	return connection.pc.Close()
 }
 
 // AddPeer accepts DATA/ACK from address. Adding a known peer keeps its state.
@@ -90,16 +92,16 @@ func (connection *Conn) AddPeer(address netip.AddrPort) {
 	}
 }
 
-// RemovePeer drops p's pending datagrams and seq state; a Send blocked on p
-// returns an error.
-func (c *Conn) RemovePeer(p netip.AddrPort) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	p = norm(p)
-	if pr := c.peers[p]; pr != nil {
-		pr.stop()
-		delete(c.peers, p)
-		c.cond.Broadcast()
+// RemovePeer drops address's pending datagrams and seq state; a Send blocked on
+// address returns an error.
+func (connection *Conn) RemovePeer(address netip.AddrPort) {
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	address = norm(address)
+	if removed := connection.peers[address]; removed != nil {
+		removed.stop()
+		delete(connection.peers, address)
+		connection.cond.Broadcast()
 	}
 }
 
@@ -195,65 +197,62 @@ func (connection *Conn) Unacked(address netip.AddrPort) (waiting int, silentSinc
 	return len(silentPeer.pending), silentSince
 }
 
-func (c *Conn) ack(from netip.AddrPort, seq uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	p := c.peers[from]
-	if p == nil {
+func (connection *Conn) ack(from netip.AddrPort, seq uint32) {
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	sender := connection.peers[from]
+	if sender == nil {
 		return
 	}
-	p.lastAck = time.Now()
-	if pd := p.pending[seq]; pd != nil {
-		pd.timer.Stop()
-		delete(p.pending, seq)
-		c.cond.Broadcast()
+	sender.lastAck = time.Now()
+	if acked := sender.pending[seq]; acked != nil {
+		acked.timer.Stop()
+		delete(sender.pending, seq)
+		connection.cond.Broadcast()
 	}
 }
 
-func (c *Conn) known(p netip.AddrPort) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.peers[p] != nil
+func (connection *Conn) known(address netip.AddrPort) bool {
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	return connection.peers[address] != nil
 }
 
-// Serve is the read loop; it returns nil when c is closed. Malformed datagrams
+// Serve is the read loop; it returns nil when the Conn is closed. Malformed datagrams
 // and datagrams from unknown peers are dropped. Every DATA is ACKed,
 // duplicates included, then passed to deliver. deliver runs on the read loop
 // and must not block.
-func (c *Conn) Serve(deliver func(from netip.AddrPort, d protocol.Data)) error {
-	buf := make([]byte, 64*1024) // Go silently truncates datagrams bigger than the buffer
+func (connection *Conn) Serve(deliver func(from netip.AddrPort, publication protocol.Data)) error {
+	buffer := make([]byte, 64*1024) // Go silently truncates datagrams bigger than the buffer
 	for {
-		n, addr, err := c.pc.ReadFrom(buf)
+		length, source, err := connection.pc.ReadFrom(buffer)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			return err
 		}
-		ua, ok := addr.(*net.UDPAddr)
-		if !ok {
+		udpSource, isUDP := source.(*net.UDPAddr)
+		if !isUDP {
 			continue
 		}
-		from := norm(ua.AddrPort())
-		ev, err := protocol.DecodeEvent(buf[:n])
+		from := norm(udpSource.AddrPort())
+		event, err := protocol.DecodeEvent(buffer[:length])
 		if err != nil {
 			continue
 		}
-		switch ev := ev.(type) {
+		switch event := event.(type) {
 		case protocol.Ack:
-			c.ack(from, ev.Seq)
+			connection.ack(from, event.Seq)
 		case protocol.Data:
-			if !c.known(from) {
+			if !connection.known(from) {
 				continue
 			}
-			c.pc.WriteTo(protocol.Ack{Seq: ev.Seq}.Encode(), addr) // a lost ACK is retransmitted by the sender
-			deliver(from, ev)
+			connection.pc.WriteTo(protocol.Ack{Seq: event.Seq}.Encode(), source) // a lost ACK is retransmitted by the sender
+			deliver(from, event)
 		}
 	}
 }
-
-// seqBefore reports whether a comes before b, modulo 2^32.
-func seqBefore(a, b uint32) bool { return int32(a-b) < 0 }
 
 // run.sh starts all roles at once, so Dial retries a refused connect every dialRetry for up to dialFor.
 const (

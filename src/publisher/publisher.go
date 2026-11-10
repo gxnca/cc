@@ -148,7 +148,7 @@ func (flows *flowPublisher) publish(flow common.Flow) error {
 	})
 }
 
-// syntheticPayload builds a small reading, well under the 100 byte cap.
+// syntheticPayload builds a small reading, so every datagram stays far below one MTU.
 func syntheticPayload(msgID uint32) []byte {
 	return fmt.Appendf(nil, "reading=%d", msgID)
 }

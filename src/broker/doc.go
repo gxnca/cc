@@ -6,14 +6,16 @@
 //
 // Each TCP connection must start with HELLO. The broker adds the client's UDP
 // address (TCP remote IP + the HELLO port) as a transport peer, registers the
-// session and only then answers HELLO_OK with its data port. A session ends on BYE, on TCP close, when the
-// broker evicts the subscriber, or when a new session arrives with the same id.
+// session and only then answers HELLO_OK with its data port. A session ends on
+// BYE, on TCP close, when the broker evicts the subscriber, or when a new
+// session arrives with the same id.
 //
 // # Delivery
 //
 // DATA from an address that is not a publisher session is ignored; transport
-// has already ACKed it. For each other DATA, the trie returns every subscriber with a matching filter
-// once, with the strongest matching qos capped at the publication's. Each
+// has already ACKed it. For each other DATA, the trie returns every subscriber
+// with a matching filter once, with the strongest matching qos capped at the
+// publication's. Each
 // subscriber has its own unbounded queue and sender goroutine, so a frozen
 // subscriber delays only itself. Before each send the sender checks the
 // filter is still there, after waiting for its window, so nothing queued is

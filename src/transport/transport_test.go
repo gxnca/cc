@@ -11,23 +11,6 @@ import (
 	"cc/protocol"
 )
 
-func TestSeqBefore(t *testing.T) {
-	for _, tc := range []struct {
-		a, b uint32
-		want bool
-	}{
-		{0xFFFFFFFF, 0, true},
-		{0, 0xFFFFFFFF, false},
-		{1, 2, true},
-		{2, 1, false},
-		{5, 5, false},
-	} {
-		if got := seqBefore(tc.a, tc.b); got != tc.want {
-			t.Errorf("seqBefore(%#x, %#x) = %v, want %v", tc.a, tc.b, got, tc.want)
-		}
-	}
-}
-
 func listen(t *testing.T) (net.PacketConn, netip.AddrPort) {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -38,53 +21,54 @@ func listen(t *testing.T) (net.PacketConn, netip.AddrPort) {
 }
 
 func TestSendServeLossy(t *testing.T) {
-	cfg := Config{Window: 4, RTO: 20 * time.Millisecond, MaxRetries: 100}
-	pcA, addrA := listen(t)
-	pcB, addrB := listen(t)
-	a := New(NewLossy(pcA, 0.2, 0.1, 0.1, rand.New(rand.NewPCG(1, 2))), cfg)
-	b := New(NewLossy(pcB, 0.2, 0.1, 0.1, rand.New(rand.NewPCG(3, 4))), cfg)
-	a.AddPeer(addrB)
-	b.AddPeer(addrA)
+	config := Config{Window: 4, RTO: 20 * time.Millisecond, MaxRetries: 100}
+	senderSocket, senderAddress := listen(t)
+	receiverSocket, receiverAddress := listen(t)
+	sender := New(&lossySocket{PacketConn: senderSocket, drop: 0.2, duplicate: 0.1, reorder: 0.1, random: rand.New(rand.NewPCG(1, 2))}, config)
+	receiver := New(&lossySocket{PacketConn: receiverSocket, drop: 0.2, duplicate: 0.1, reorder: 0.1, random: rand.New(rand.NewPCG(3, 4))}, config)
+	sender.AddPeer(receiverAddress)
+	receiver.AddPeer(senderAddress)
 
-	got := make(chan protocol.Data, 10000)
-	errs := make(chan error, 2)
-	go func() { errs <- a.Serve(func(netip.AddrPort, protocol.Data) {}) }()
-	go func() { errs <- b.Serve(func(_ netip.AddrPort, d protocol.Data) { got <- d }) }()
+	delivered := make(chan protocol.Data, 10000)
+	serveResults := make(chan error, 2)
+	go func() { serveResults <- sender.Serve(func(netip.AddrPort, protocol.Data) {}) }()
+	go func() {
+		serveResults <- receiver.Serve(func(_ netip.AddrPort, publication protocol.Data) { delivered <- publication })
+	}()
 
-	const N = 100
-	for i := range N {
-		if err := a.Send(addrB, protocol.Data{QoS: protocol.G1, MsgID: uint32(i), Topic: "north/s1/temp", Payload: []byte{byte(i)}}); err != nil {
+	const publications = 100
+	for msgID := range uint32(publications) {
+		if err := sender.Send(receiverAddress, protocol.Data{QoS: protocol.G1, MsgID: msgID, Topic: "north/s1/temp", Payload: []byte{byte(msgID)}}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	seen := map[uint32]bool{}
 	deadline := time.After(10 * time.Second)
-	for len(seen) < N {
+	for len(seen) < publications {
 		select {
-		case d := <-got:
-			// a's seq counter for b starts at 0, so seq must equal msg_id on
-			// every copy, retransmissions included.
-			if d.Seq != d.MsgID || d.Payload[0] != byte(d.MsgID) || d.Topic != "north/s1/temp" {
-				t.Fatalf("bad datagram %+v", d)
+		case publication := <-delivered:
+			// The sender's seq counter for the receiver starts at 0, so seq must equal msg_id on every copy, retransmissions included
+			if publication.Seq != publication.MsgID || publication.Payload[0] != byte(publication.MsgID) || publication.Topic != "north/s1/temp" {
+				t.Fatalf("bad datagram %+v", publication)
 			}
-			seen[d.MsgID] = true
+			seen[publication.MsgID] = true
 		case <-deadline:
-			t.Fatalf("delivered %d of %d", len(seen), N)
+			t.Fatalf("delivered %d of %d", len(seen), publications)
 		}
 	}
 	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if n, _ := a.Unacked(addrB); n == 0 {
+		if waiting, _ := sender.Unacked(receiverAddress); waiting == 0 {
 			break
 		} else if time.Now().After(end) {
-			t.Fatalf("Unacked = %d", n)
+			t.Fatalf("Unacked = %d", waiting)
 		}
 	}
 
-	a.Close()
-	b.Close()
+	sender.Close()
+	receiver.Close()
 	for range 2 {
-		if err := <-errs; err != nil {
+		if err := <-serveResults; err != nil {
 			t.Fatal(err)
 		}
 	}

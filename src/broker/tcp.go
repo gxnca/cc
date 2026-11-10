@@ -8,13 +8,13 @@ import (
 )
 
 // AcceptTCP runs HandleClient on its own goroutine for each SubControl connection until the listener closes.
-func (b *Broker) AcceptTCP() {
+func (broker *Broker) AcceptTCP() {
 	for {
-		conn, err := b.TCPListener.Accept()
+		conn, err := broker.TCPListener.Accept()
 		if err != nil {
 			return
 		}
-		go b.HandleClient(conn)
+		go broker.HandleClient(conn)
 	}
 }
 
