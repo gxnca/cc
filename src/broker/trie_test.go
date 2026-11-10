@@ -1,4 +1,4 @@
-package tests
+package broker
 
 import (
 	"fmt"
@@ -7,15 +7,14 @@ import (
 	"sync"
 	"testing"
 
-	"cc/broker"
 	"cc/protocol"
 )
 
 // helper to create a dummy subscriber session for trie tests
-func createDummySub(id string) (*broker.SubscriberSession, func()) {
+func createDummySub(id string) (*SubscriberSession, func()) {
 	c1, c2 := net.Pipe()
 	addr := netip.MustParseAddrPort("127.0.0.1:9000")
-	sub := broker.NewSubscriberSession(id, c1, addr)
+	sub := NewSubscriberSession(id, c1, addr)
 	cleanup := func() {
 		c1.Close()
 		c2.Close()
@@ -25,7 +24,7 @@ func createDummySub(id string) (*broker.SubscriberSession, func()) {
 
 // TestTrie_ExactMatch verifies exact topic matching.
 func TestTrie_ExactMatch(t *testing.T) {
-	trie := broker.NewTrie()
+	trie := NewTrie()
 	sub, cleanup := createDummySub("sub1")
 	defer cleanup()
 
@@ -49,7 +48,7 @@ func TestTrie_ExactMatch(t *testing.T) {
 
 // TestTrie_Wildcards verifies 2nd level (station/*) and 1st level (region/*) wildcards.
 func TestTrie_Wildcards(t *testing.T) {
-	trie := broker.NewTrie()
+	trie := NewTrie()
 	subStation, clean1 := createDummySub("subStation")
 	defer clean1()
 	subRegion, clean2 := createDummySub("subRegion")
@@ -86,7 +85,7 @@ func TestTrie_Wildcards(t *testing.T) {
 // TestTrie_OverlappingFiltersDeduplication tests that overlapping filters
 // on the SAME subscriber yield exactly ONE delivery.
 func TestTrie_OverlappingFiltersDeduplication(t *testing.T) {
-	trie := broker.NewTrie()
+	trie := NewTrie()
 	sub, cleanup := createDummySub("sub1")
 	defer cleanup()
 
@@ -112,7 +111,7 @@ func TestTrie_OverlappingFiltersDeduplication(t *testing.T) {
 // TestTrie_EffectiveQoSResolution verifies QoS calculation:
 // effQoS = min(max(subMatchingQoS), pubQoS)
 func TestTrie_EffectiveQoSResolution(t *testing.T) {
-	trie := broker.NewTrie()
+	trie := NewTrie()
 	sub, cleanup := createDummySub("sub1")
 	defer cleanup()
 
@@ -133,7 +132,7 @@ func TestTrie_EffectiveQoSResolution(t *testing.T) {
 
 // TestTrie_RemoveSubscription verifies removal of a single filter.
 func TestTrie_RemoveSubscription(t *testing.T) {
-	trie := broker.NewTrie()
+	trie := NewTrie()
 	sub, cleanup := createDummySub("sub1")
 	defer cleanup()
 
@@ -162,7 +161,7 @@ func TestTrie_RemoveSubscription(t *testing.T) {
 
 // TestTrie_RemoveSubscriber verifies clean complete subscriber removal in O(1).
 func TestTrie_RemoveSubscriber(t *testing.T) {
-	trie := broker.NewTrie()
+	trie := NewTrie()
 	sub, cleanup := createDummySub("sub1")
 	defer cleanup()
 
@@ -184,11 +183,11 @@ func TestTrie_RemoveSubscriber(t *testing.T) {
 
 // TestTrie_Concurrency verifies thread safety under parallel writes and reads.
 func TestTrie_Concurrency(t *testing.T) {
-	trie := broker.NewTrie()
+	trie := NewTrie()
 	var wg sync.WaitGroup
 
 	numSubs := 20
-	subs := make([]*broker.SubscriberSession, numSubs)
+	subs := make([]*SubscriberSession, numSubs)
 	for i := 0; i < numSubs; i++ {
 		sub, clean := createDummySub(fmt.Sprintf("sub%d", i))
 		defer clean()

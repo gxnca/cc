@@ -7,17 +7,17 @@ import (
 	"cc/protocol"
 )
 
-// TrieNode is one topic level; its Subs hold "region/*" at depth 1, "region/station/*" at depth 2 and exact topics at depth 3.
+// TrieNode is one topic level; its subs hold "region/*" at depth 1, "region/station/*" at depth 2 and exact topics at depth 3.
 type TrieNode struct {
-	Children map[string]*TrieNode
-	Subs     map[*SubscriberSession]protocol.QoS
+	children map[string]*TrieNode
+	subs     map[*SubscriberSession]protocol.QoS
 }
 
 // NewTrieNode returns a node with no children and no subscribers.
 func NewTrieNode() *TrieNode {
 	return &TrieNode{
-		Children: make(map[string]*TrieNode),
-		Subs:     make(map[*SubscriberSession]protocol.QoS),
+		children: make(map[string]*TrieNode),
+		subs:     make(map[*SubscriberSession]protocol.QoS),
 	}
 }
 
@@ -43,15 +43,15 @@ func (t *Trie) AddSubscription(sub *SubscriberSession, filter string, qos protoc
 	current := t.root
 
 	for _, part := range parts {
-		child, exists := current.Children[part]
+		child, exists := current.children[part]
 		if !exists {
 			child = NewTrieNode()
-			current.Children[part] = child
+			current.children[part] = child
 		}
 		current = child
 	}
 
-	current.Subs[sub] = qos
+	current.subs[sub] = qos
 	targetNode := current
 	t.mu.Unlock()
 
@@ -66,7 +66,7 @@ func (t *Trie) RemoveSubscription(sub *SubscriberSession, filter string) {
 	}
 
 	t.mu.Lock()
-	delete(node.Subs, sub)
+	delete(node.subs, sub)
 	t.mu.Unlock()
 }
 
@@ -79,7 +79,7 @@ func (t *Trie) RemoveSubscriber(sub *SubscriberSession) {
 
 	t.mu.Lock()
 	for _, node := range nodes {
-		delete(node.Subs, sub)
+		delete(node.subs, sub)
 	}
 	t.mu.Unlock()
 }
@@ -94,13 +94,13 @@ func (t *Trie) Match(topic string, pubQoS protocol.QoS) map[*SubscriberSession]p
 	current := t.root
 
 	for _, part := range parts {
-		child, ok := current.Children[part]
+		child, ok := current.children[part]
 		if !ok {
 			break
 		}
 		current = child
 
-		for sub, qos := range current.Subs {
+		for sub, qos := range current.subs {
 			effQoS := qos
 			if pubQoS < effQoS {
 				effQoS = pubQoS

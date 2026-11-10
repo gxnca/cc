@@ -10,27 +10,27 @@ import (
 
 // PublisherSession is a publisher's SubControl session; publishers get no publications, so it has no queue.
 type PublisherSession struct {
-	ID       string
-	TCPConn  net.Conn
-	DataAddr netip.AddrPort // TCP remote IP + UDP port from HELLO
+	id       string
+	tcpConn  net.Conn
+	dataAddr netip.AddrPort // TCP remote IP + UDP port from HELLO
 }
 
 // NewPublisherSession returns the session of a publisher that sent HELLO.
 func NewPublisherSession(id string, conn net.Conn, addr netip.AddrPort) *PublisherSession {
 	return &PublisherSession{
-		ID:       id,
-		TCPConn:  conn,
-		DataAddr: addr,
+		id:       id,
+		tcpConn:  conn,
+		dataAddr: addr,
 	}
 }
 
 // SubscriberSession is a subscriber's SubControl session with its own outgoing queue, so a frozen subscriber delays only itself.
 type SubscriberSession struct {
-	ID       string
-	TCPConn  net.Conn
-	DataAddr netip.AddrPort // TCP remote IP + UDP port from HELLO
+	id       string
+	tcpConn  net.Conn
+	dataAddr netip.AddrPort // TCP remote IP + UDP port from HELLO
 
-	mu     sync.Mutex // guards closed, queue and Nodes
+	mu     sync.Mutex // guards closed, queue and nodes
 	closed bool
 
 	// queue has no size limit: dropping would lose a publication already ACKed to its publisher; eviction bounds it.
@@ -38,17 +38,17 @@ type SubscriberSession struct {
 
 	queueChanged *sync.Cond // wakes Dequeue on Enqueue and Close
 
-	// Nodes maps each filter of this subscriber to its trie node, for removal without a walk.
-	Nodes map[string]*TrieNode
+	// nodes maps each filter of this subscriber to its trie node, for removal without a walk.
+	nodes map[string]*TrieNode
 }
 
 // NewSubscriberSession returns the session of a subscriber that sent HELLO, with an empty queue.
 func NewSubscriberSession(id string, conn net.Conn, addr netip.AddrPort) *SubscriberSession {
 	session := &SubscriberSession{
-		ID:       id,
-		TCPConn:  conn,
-		DataAddr: addr,
-		Nodes:    make(map[string]*TrieNode),
+		id:       id,
+		tcpConn:  conn,
+		dataAddr: addr,
+		nodes:    make(map[string]*TrieNode),
 	}
 	session.queueChanged = sync.NewCond(&session.mu)
 	return session
@@ -97,8 +97,8 @@ func (s *SubscriberSession) Close() error {
 	s.closed = true
 
 	var err error
-	if s.TCPConn != nil {
-		err = s.TCPConn.Close()
+	if s.tcpConn != nil {
+		err = s.tcpConn.Close()
 	}
 
 	s.queue = nil
@@ -110,7 +110,7 @@ func (s *SubscriberSession) Close() error {
 func (s *SubscriberSession) AddNode(filter string, node *TrieNode) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.Nodes[filter] = node
+	s.nodes[filter] = node
 }
 
 // PopNode removes and returns the trie node of filter, or nil if the subscriber does not have it.
@@ -118,9 +118,9 @@ func (s *SubscriberSession) PopNode(filter string) *TrieNode {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	node, exists := s.Nodes[filter]
+	node, exists := s.nodes[filter]
 	if exists {
-		delete(s.Nodes, filter)
+		delete(s.nodes, filter)
 		return node
 	}
 	return nil
@@ -131,7 +131,7 @@ func (s *SubscriberSession) DrainNodes() map[string]*TrieNode {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	nodes := s.Nodes
-	s.Nodes = make(map[string]*TrieNode)
+	nodes := s.nodes
+	s.nodes = make(map[string]*TrieNode)
 	return nodes
 }

@@ -1,4 +1,4 @@
-package tests
+package broker
 
 import (
 	"net"
@@ -6,12 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"cc/broker"
 	"cc/protocol"
 )
 
 // dequeueWithin fails the test if no publication is queued shortly.
-func dequeueWithin(t *testing.T, sub *broker.SubscriberSession) protocol.Data {
+func dequeueWithin(t *testing.T, sub *SubscriberSession) protocol.Data {
 	t.Helper()
 
 	dequeued := make(chan protocol.Data, 1)
@@ -38,7 +37,7 @@ func TestSubscriberSession_EnqueueKeepsEveryPublication(t *testing.T) {
 	defer c2.Close()
 
 	addr := netip.MustParseAddrPort("127.0.0.1:9001")
-	sub := broker.NewSubscriberSession("sub1", c1, addr)
+	sub := NewSubscriberSession("sub1", c1, addr)
 
 	const burstSize = 1000
 	for i := 0; i < burstSize; i++ {
@@ -60,7 +59,7 @@ func TestSubscriberSession_CloseWakesDequeue(t *testing.T) {
 	c1, c2 := net.Pipe()
 	defer c2.Close()
 
-	sub := broker.NewSubscriberSession("sub1", c1, netip.MustParseAddrPort("127.0.0.1:9001"))
+	sub := NewSubscriberSession("sub1", c1, netip.MustParseAddrPort("127.0.0.1:9001"))
 
 	stopped := make(chan struct{})
 	go func() {
@@ -85,7 +84,7 @@ func TestSubscriberSession_CloseIdempotence(t *testing.T) {
 	defer c2.Close()
 
 	addr := netip.MustParseAddrPort("127.0.0.1:9001")
-	sub := broker.NewSubscriberSession("sub1", c1, addr)
+	sub := NewSubscriberSession("sub1", c1, addr)
 
 	// Multiple closes must not panic or error
 	for i := 0; i < 3; i++ {

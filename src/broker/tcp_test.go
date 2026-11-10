@@ -1,4 +1,4 @@
-package tests
+package broker
 
 import (
 	"errors"
@@ -7,13 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"cc/broker"
 	"cc/common"
 	"cc/protocol"
 )
 
 // helper to instantiate a test broker with a fake transport
-func createTestBroker() *broker.Broker {
+func createTestBroker() *Broker {
 	cfg := common.Config{
 		Bind:        "127.0.0.1",
 		ControlPort: 5000,
@@ -21,8 +20,8 @@ func createTestBroker() *broker.Broker {
 		EvictAfter:  2 * time.Second,
 		Duration:    10 * time.Second,
 	}
-	b := broker.NewBroker(cfg)
-	b.Transport = newFakeTransport()
+	b := NewBroker(cfg)
+	b.transport = newFakeTransport()
 	return b
 }
 
@@ -83,9 +82,9 @@ func TestHandleClient_PublisherLifecycle(t *testing.T) {
 	// Wait briefly for registration
 	time.Sleep(20 * time.Millisecond)
 
-	b.Mu.RLock()
-	pubSession, exists := b.PubSessions["pub1"]
-	b.Mu.RUnlock()
+	b.mu.RLock()
+	pubSession, exists := b.publishers["pub1"]
+	b.mu.RUnlock()
 	if !exists || pubSession == nil {
 		t.Fatalf("expected publisher to be registered in PubSessions")
 	}
@@ -98,9 +97,9 @@ func TestHandleClient_PublisherLifecycle(t *testing.T) {
 	// Wait for handler to exit and run defer cleanup
 	time.Sleep(30 * time.Millisecond)
 
-	b.Mu.RLock()
-	_, stillExists := b.PubSessions["pub1"]
-	b.Mu.RUnlock()
+	b.mu.RLock()
+	_, stillExists := b.publishers["pub1"]
+	b.mu.RUnlock()
 	if stillExists {
 		t.Fatalf("expected publisher to be removed after BYE")
 	}
@@ -135,9 +134,9 @@ func TestHandleClient_SubscriberLifecycle(t *testing.T) {
 
 	time.Sleep(20 * time.Millisecond)
 
-	b.Mu.RLock()
-	subSession, exists := b.Subscribers["sub1"]
-	b.Mu.RUnlock()
+	b.mu.RLock()
+	subSession, exists := b.subscribers["sub1"]
+	b.mu.RUnlock()
 	if !exists || subSession == nil {
 		t.Fatalf("expected subscriber in Subscribers map")
 	}
@@ -154,7 +153,7 @@ func TestHandleClient_SubscriberLifecycle(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 
 	// Verify Trie updated
-	matches := b.Trie.Match("north/st1/temp", protocol.G2)
+	matches := b.trie.Match("north/st1/temp", protocol.G2)
 	if len(matches) != 1 || matches[subSession] != protocol.G2 {
 		t.Fatalf("expected trie match for subscriber")
 	}
@@ -170,7 +169,7 @@ func TestHandleClient_SubscriberLifecycle(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 
 	// Verify Trie updated
-	matchesAfterUnsub := b.Trie.Match("north/st1/temp", protocol.G2)
+	matchesAfterUnsub := b.trie.Match("north/st1/temp", protocol.G2)
 	if len(matchesAfterUnsub) != 0 {
 		t.Fatalf("expected 0 matches after unsubscribe, got %d", len(matchesAfterUnsub))
 	}
@@ -182,9 +181,9 @@ func TestHandleClient_SubscriberLifecycle(t *testing.T) {
 
 	time.Sleep(30 * time.Millisecond)
 
-	b.Mu.RLock()
-	_, stillSubbed := b.Subscribers["sub1"]
-	b.Mu.RUnlock()
+	b.mu.RLock()
+	_, stillSubbed := b.subscribers["sub1"]
+	b.mu.RUnlock()
 	if stillSubbed {
 		t.Fatalf("expected subscriber to be removed from map after BYE")
 	}
@@ -205,10 +204,10 @@ func TestHandleClient_InvalidFirstFrame(t *testing.T) {
 
 	time.Sleep(30 * time.Millisecond)
 
-	b.Mu.RLock()
-	numSubs := len(b.Subscribers)
-	numPubs := len(b.PubSessions)
-	b.Mu.RUnlock()
+	b.mu.RLock()
+	numSubs := len(b.subscribers)
+	numPubs := len(b.publishers)
+	b.mu.RUnlock()
 
 	if numSubs != 0 || numPubs != 0 {
 		t.Fatalf("expected 0 sessions registered on invalid first frame")
@@ -239,9 +238,9 @@ func TestHandleClient_UnexpectedDisconnect(t *testing.T) {
 
 	time.Sleep(30 * time.Millisecond)
 
-	b.Mu.RLock()
-	_, stillExists := b.Subscribers["abruptSub"]
-	b.Mu.RUnlock()
+	b.mu.RLock()
+	_, stillExists := b.subscribers["abruptSub"]
+	b.mu.RUnlock()
 
 	if stillExists {
 		t.Fatalf("expected subscriber to be cleanly removed after abrupt TCP close")
@@ -249,7 +248,7 @@ func TestHandleClient_UnexpectedDisconnect(t *testing.T) {
 }
 
 // openSession completes a HELLO exchange with testBroker and returns the client end.
-func openSession(t *testing.T, testBroker *broker.Broker, role protocol.Role, udpPort uint16, id string) net.Conn {
+func openSession(t *testing.T, testBroker *Broker, role protocol.Role, udpPort uint16, id string) net.Conn {
 	t.Helper()
 	clientConn, serverConn := loopbackTCPPair(t)
 	go testBroker.HandleClient(serverConn)
@@ -269,14 +268,14 @@ func TestHandleClient_ReusedIDTakesOverSession(t *testing.T) {
 	testCases := []struct {
 		name       string
 		role       protocol.Role
-		registered func(testBroker *broker.Broker) bool
+		registered func(testBroker *Broker) bool
 	}{
-		{"subscriber", protocol.RoleSubscriber, func(testBroker *broker.Broker) bool {
-			_, exists := testBroker.Subscribers["sameId"]
+		{"subscriber", protocol.RoleSubscriber, func(testBroker *Broker) bool {
+			_, exists := testBroker.subscribers["sameId"]
 			return exists
 		}},
-		{"publisher", protocol.RolePublisher, func(testBroker *broker.Broker) bool {
-			_, exists := testBroker.PubSessions["sameId"]
+		{"publisher", protocol.RolePublisher, func(testBroker *Broker) bool {
+			_, exists := testBroker.publishers["sameId"]
 			return exists
 		}},
 	}
@@ -295,9 +294,9 @@ func TestHandleClient_ReusedIDTakesOverSession(t *testing.T) {
 			firstClient.Close()
 			time.Sleep(30 * time.Millisecond)
 
-			testBroker.Mu.RLock()
+			testBroker.mu.RLock()
 			stillRegistered := testCase.registered(testBroker)
-			testBroker.Mu.RUnlock()
+			testBroker.mu.RUnlock()
 			if !stillRegistered {
 				t.Fatal("second session was removed by the first one's cleanup")
 			}
