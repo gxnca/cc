@@ -1,8 +1,10 @@
-# Tests for phases 1 and 2
+# Tests for phases 1, 2 and 3
 
 Each folder in `scenarios/` is one test run: the configs for broker1, pub1 and
-sub1 (with the CORE addresses) and a `scenario.env` saying which topics are G2
-and whether sub1 gets frozen.
+one or more subscribers (with the CORE addresses), and a `scenario.env` with a
+short description and, for some, a subscriber to freeze or extra checks.
+
+Phases 1 and 2:
 
 - `first-publication`: one message from pub1 to sub1
 - `burst`: 1500 messages in about 2 seconds
@@ -10,17 +12,26 @@ and whether sub1 gets frozen.
 - `short-freeze`: sub1 is stopped for 3 s, so it should not be evicted or lose anything
 - `long-freeze`: sub1 is stopped for 8 s, so it should be evicted and log nothing published after that
 
+Phase 3:
+
+- `fan-out`: four subscribers with different filters, each gets only what it asked for (sub4 gets nothing)
+- `overlapping-filters`: sub1 has three filters that overlap and should get one copy of each message
+- `independence`: sub1 is stopped and evicted while sub2 and sub3 keep getting everything within 500 ms
+- `g2-loss`: G1 and G2 together, meant to run with packet loss; G2 logs can't have duplicates
+
 ## Running locally
 
 ```sh
 test/run_scenario.sh all
-test/run_scenario.sh burst long-freeze
+test/run_scenario.sh fan-out independence
 ```
 
-The script deletes `bin/`, starts the three roles at the same time through
-`run.sh` from another folder, and waits for them to finish. Then it checks that
-the code was built only once, that everyone exited with 0, that broker1 and sub1
-did not exit before their duration, and runs `check_logs.sh` on the logs.
+The script deletes `bin/`, starts every role at the same time through `run.sh`
+from another folder, and waits for them to finish. Then it checks that the code
+was built only once, that everyone exited with 0, that the broker and the
+subscribers did not exit before their duration, and runs `check_logs.sh` for
+each subscriber. It reads each subscriber's filters from its config, so it
+knows what that subscriber should get and which topics are G2 for it.
 Output goes to `/tmp/cc-tp2-test/<scenario>/`.
 
 To test with loss on your machine (needs sudo, and affects all local traffic
@@ -28,13 +39,16 @@ while it is on):
 
 ```sh
 sudo tc qdisc add dev lo root netem loss 10%
-test/run_scenario.sh loss
+test/run_scenario.sh loss g2-loss
 sudo tc qdisc del dev lo root
 ```
 
+`overlapping-filters` and `independence` expect no loss: with loss, G1
+duplicates and slower deliveries are normal.
+
 ## Running in CORE
 
-Use the same configs. Open a shell on broker1, pub1 and sub1, run
+Use the same configs. Open a shell on broker1, pub1 and each subscriber, run
 `mkdir -p /tmp/tp2` on each, and start them at about the same time:
 
 ```sh
@@ -43,15 +57,17 @@ Use the same configs. Open a shell on broker1, pub1 and sub1, run
 ./run.sh subscriber --id sub1    --config <repo>/test/scenarios/<scenario>/sub1.conf
 ```
 
-For the freeze tests, use `kill -STOP <pid>` and `kill -CONT <pid>` on sub1
-from another shell. Packet loss is set on the L1 link, and captures are taken
-on L1 from r1.
+The subscriber addresses are in the first line of each config (sub1 on
+10.0.2.31, sub2 on 10.0.2.32, ...). For the freeze tests, use `kill -STOP <pid>`
+and `kill -CONT <pid>` on the subscriber from another shell. Packet loss is set
+on the L1 link, and captures are taken on L1 from r1.
 
-When it ends, check the logs:
+When it ends, check each subscriber's log, passing its filters and its G2 topics:
 
 ```sh
-test/check_logs.sh --g2 north/station7/humidity /tmp/tp2/pub1.log /tmp/tp2/sub1.log
+test/check_logs.sh --filter 'north/*' --g2 north/station7/humidity /tmp/tp2/pub1.log /tmp/tp2/sub2.log
 ```
 
-For `long-freeze`, also pass `--cutoff <ms>`: the time of the SIGSTOP in
-milliseconds plus `evict_after` plus one second.
+For a subscriber that was evicted, also pass `--cutoff <ms>`: the time of the
+SIGSTOP in milliseconds plus `evict_after` plus one second. Run
+`test/check_logs.sh` with no arguments to see all the options.
