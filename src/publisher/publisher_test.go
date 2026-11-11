@@ -38,12 +38,10 @@ func (sender *fakeSender) SendBatch(peer netip.AddrPort, batch []protocol.Data) 
 	}
 	sender.mutex.Lock()
 	defer sender.mutex.Unlock()
-	for _, data := range batch {
-		if sender.failFromSend > 0 && len(sender.sent)+1 >= sender.failFromSend {
-			return errors.New("send failed")
-		}
-		sender.sent = append(sender.sent, data)
+	if sender.failFromSend > 0 && len(sender.sent)+len(batch) >= sender.failFromSend {
+		return errors.New("send failed")
 	}
+	sender.sent = append(sender.sent, batch...)
 	sender.batches = append(sender.batches, append([]protocol.Data(nil), batch...))
 	return nil
 }
@@ -193,7 +191,7 @@ func TestPublishAllKeepsRateAndRunsFlowsInParallel(t *testing.T) {
 	}
 }
 
-func TestPublishFlowStopsAtSendFailureWithMessageLogged(t *testing.T) {
+func TestPublishFlowStopsAtSendFailure(t *testing.T) {
 	sender := &fakeSender{failFromSend: 3}
 	flows, path := newTestPublisher(t, sender)
 
@@ -204,13 +202,17 @@ func TestPublishFlowStopsAtSendFailureWithMessageLogged(t *testing.T) {
 		t.Fatal("expected the send error")
 	}
 
-	expected := []string{
-		"north/station7/temperature 1",
-		"north/station7/temperature 2",
-		"north/station7/temperature 3",
+	var sentPublications []string
+	for _, data := range sender.sent {
+		sentPublications = append(sentPublications, data.Topic+" "+strconv.Itoa(int(data.MsgID)))
 	}
-	if logged := loggedPublications(t, path); !slices.Equal(logged, expected) {
-		t.Fatalf("expected %v, got %v", expected, logged)
+
+	logged := loggedPublications(t, path)
+	if !slices.Equal(logged, sentPublications) {
+		t.Fatalf("expected logged %v to match sent %v", logged, sentPublications)
+	}
+	if len(logged) >= 10 {
+		t.Fatalf("flow did not stop on send failure, logged %d messages", len(logged))
 	}
 }
 

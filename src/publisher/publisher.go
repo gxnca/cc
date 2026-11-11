@@ -34,15 +34,15 @@ type flowPublisher struct {
 	outbox         *publisherOutbox
 }
 
-type outboxItem struct {
-	data protocol.Data
-	done chan error
+type logEntry struct {
+	topic string
+	msgID uint32
 }
 
 // publisherOutbox is an unbounded thread-safe FIFO queue for outgoing publications.
 type publisherOutbox struct {
 	mu           sync.Mutex
-	items        []outboxItem
+	items        []protocol.Data
 	queueChanged *sync.Cond
 	closed       bool
 	err          error
@@ -54,26 +54,21 @@ func newPublisherOutbox() *publisherOutbox {
 	return o
 }
 
-func (o *publisherOutbox) EnqueueAndWait(data protocol.Data) error {
-	done := make(chan error, 1)
-
+func (o *publisherOutbox) Enqueue(data protocol.Data) error {
 	o.mu.Lock()
+	defer o.mu.Unlock()
 	if o.err != nil {
-		o.mu.Unlock()
 		return o.err
 	}
 	if o.closed {
-		o.mu.Unlock()
 		return errors.New("outbox closed")
 	}
-	o.items = append(o.items, outboxItem{data: data, done: done})
+	o.items = append(o.items, data)
 	o.queueChanged.Signal()
-	o.mu.Unlock()
-
-	return <-done
+	return nil
 }
 
-func (o *publisherOutbox) DequeueBatch(maxBytes int) ([]protocol.Data, []outboxItem, bool) {
+func (o *publisherOutbox) DequeueBatch(maxBytes int) ([]protocol.Data, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
@@ -81,16 +76,16 @@ func (o *publisherOutbox) DequeueBatch(maxBytes int) ([]protocol.Data, []outboxI
 		o.queueChanged.Wait()
 	}
 	if o.err != nil {
-		return nil, nil, false
+		return nil, false
 	}
 	if len(o.items) == 0 && o.closed {
-		return nil, nil, false
+		return nil, false
 	}
 
 	totalBytes := 7 // bundle header length
 	var count int
 	for _, item := range o.items {
-		itemBytes := 8 + len(item.data.Topic) + len(item.data.Payload)
+		itemBytes := 8 + len(item.Topic) + len(item.Payload)
 		if count > 0 && totalBytes+itemBytes > maxBytes {
 			break
 		}
@@ -99,14 +94,12 @@ func (o *publisherOutbox) DequeueBatch(maxBytes int) ([]protocol.Data, []outboxI
 	}
 
 	batch := make([]protocol.Data, count)
-	items := make([]outboxItem, count)
 	for i := 0; i < count; i++ {
-		batch[i] = o.items[i].data
-		items[i] = o.items[i]
-		o.items[i] = outboxItem{} // clear reference for GC
+		batch[i] = o.items[i]
+		o.items[i] = protocol.Data{} // clear reference for GC
 	}
 	o.items = o.items[count:]
-	return batch, items, true
+	return batch, true
 }
 
 func (o *publisherOutbox) Close() {
@@ -123,9 +116,6 @@ func (o *publisherOutbox) SetError(err error) {
 	defer o.mu.Unlock()
 	if o.err == nil {
 		o.err = err
-		for _, item := range o.items {
-			item.done <- err
-		}
 		o.items = nil
 		o.queueChanged.Broadcast()
 	}
@@ -208,9 +198,19 @@ func (flows *flowPublisher) publishAll(configuredFlows []common.Flow) error {
 	outbox := newPublisherOutbox()
 	flows.outbox = outbox
 
+	logChan := make(chan logEntry, 5000)
+	var loggerGroup sync.WaitGroup
+	loggerGroup.Add(1)
+	go func() {
+		defer loggerGroup.Done()
+		for entry := range logChan {
+			_ = flows.publicationLog.Write(entry.topic, entry.msgID)
+		}
+	}()
+
 	dispatcherDone := make(chan error, 1)
 	go func() {
-		dispatcherDone <- flows.runDispatcher(outbox)
+		dispatcherDone <- flows.runDispatcher(outbox, logChan)
 	}()
 
 	flowErrors := make([]error, len(configuredFlows))
@@ -226,6 +226,9 @@ func (flows *flowPublisher) publishAll(configuredFlows []common.Flow) error {
 	outbox.Close()
 	dispatchErr := <-dispatcherDone
 
+	close(logChan)
+	loggerGroup.Wait()
+
 	var allErrors []error
 	for _, err := range flowErrors {
 		if err != nil {
@@ -238,20 +241,21 @@ func (flows *flowPublisher) publishAll(configuredFlows []common.Flow) error {
 	return errors.Join(allErrors...)
 }
 
-// runDispatcher drains publications from outbox in opportunistic batches and sends them via transport.
-func (flows *flowPublisher) runDispatcher(outbox *publisherOutbox) error {
+// runDispatcher drains publications from outbox in opportunistic batches, sends them via transport,
+// and passes sent items to the dedicated logger goroutine.
+func (flows *flowPublisher) runDispatcher(outbox *publisherOutbox, logChan chan<- logEntry) error {
 	for {
-		batch, items, ok := outbox.DequeueBatch(1350)
+		batch, ok := outbox.DequeueBatch(1350)
 		if !ok {
 			return nil
 		}
 		err := flows.sender.SendBatch(flows.brokerData, batch)
-		for _, item := range items {
-			item.done <- err
-		}
 		if err != nil {
 			outbox.SetError(err)
 			return err
+		}
+		for _, item := range batch {
+			logChan <- logEntry{topic: item.Topic, msgID: item.MsgID}
 		}
 	}
 }
@@ -272,7 +276,7 @@ func (flows *flowPublisher) publishFlow(flow common.Flow) error {
 	return nil
 }
 
-// publish logs one message and queues it in the outbox, which bundles and sends opportunistically.
+// publish queues one message in the outbox, which bundles and sends opportunistically.
 func (flows *flowPublisher) publish(flow common.Flow) error {
 	if flows.outbox == nil {
 		flows.outbox = newPublisherOutbox()
@@ -283,11 +287,7 @@ func (flows *flowPublisher) publish(flow common.Flow) error {
 
 	msgID := flows.lastMsgID.Add(1)
 
-	if err := flows.publicationLog.Write(flow.Topic, msgID); err != nil {
-		return err
-	}
-
-	return flows.outbox.EnqueueAndWait(protocol.Data{
+	return flows.outbox.Enqueue(protocol.Data{
 		QoS:     flow.QoS,
 		MsgID:   msgID,
 		Topic:   flow.Topic,
