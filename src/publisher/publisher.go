@@ -34,11 +34,6 @@ type flowPublisher struct {
 	outbox         *publisherOutbox
 }
 
-type logEntry struct {
-	topic string
-	msgID uint32
-}
-
 // publisherOutbox is an unbounded thread-safe FIFO queue for outgoing publications.
 type publisherOutbox struct {
 	mu           sync.Mutex
@@ -198,19 +193,9 @@ func (flows *flowPublisher) publishAll(configuredFlows []common.Flow) error {
 	outbox := newPublisherOutbox()
 	flows.outbox = outbox
 
-	logChan := make(chan logEntry, 5000)
-	var loggerGroup sync.WaitGroup
-	loggerGroup.Add(1)
-	go func() {
-		defer loggerGroup.Done()
-		for entry := range logChan {
-			_ = flows.publicationLog.Write(entry.topic, entry.msgID)
-		}
-	}()
-
 	dispatcherDone := make(chan error, 1)
 	go func() {
-		dispatcherDone <- flows.runDispatcher(outbox, logChan)
+		dispatcherDone <- flows.runDispatcher(outbox)
 	}()
 
 	flowErrors := make([]error, len(configuredFlows))
@@ -226,9 +211,6 @@ func (flows *flowPublisher) publishAll(configuredFlows []common.Flow) error {
 	outbox.Close()
 	dispatchErr := <-dispatcherDone
 
-	close(logChan)
-	loggerGroup.Wait()
-
 	var allErrors []error
 	for _, err := range flowErrors {
 		if err != nil {
@@ -241,9 +223,8 @@ func (flows *flowPublisher) publishAll(configuredFlows []common.Flow) error {
 	return errors.Join(allErrors...)
 }
 
-// runDispatcher drains publications from outbox in opportunistic batches, sends them via transport,
-// and passes sent items to the dedicated logger goroutine.
-func (flows *flowPublisher) runDispatcher(outbox *publisherOutbox, logChan chan<- logEntry) error {
+// runDispatcher drains publications from outbox in opportunistic batches and sends them via transport.
+func (flows *flowPublisher) runDispatcher(outbox *publisherOutbox) error {
 	for {
 		batch, ok := outbox.DequeueBatch(1350)
 		if !ok {
@@ -253,9 +234,6 @@ func (flows *flowPublisher) runDispatcher(outbox *publisherOutbox, logChan chan<
 		if err != nil {
 			outbox.SetError(err)
 			return err
-		}
-		for _, item := range batch {
-			logChan <- logEntry{topic: item.Topic, msgID: item.MsgID}
 		}
 	}
 }
@@ -276,7 +254,7 @@ func (flows *flowPublisher) publishFlow(flow common.Flow) error {
 	return nil
 }
 
-// publish queues one message in the outbox, which bundles and sends opportunistically.
+// publish logs one message before queueing it, so the log line exists before any copy can reach a subscriber.
 func (flows *flowPublisher) publish(flow common.Flow) error {
 	if flows.outbox == nil {
 		flows.outbox = newPublisherOutbox()
@@ -286,6 +264,10 @@ func (flows *flowPublisher) publish(flow common.Flow) error {
 	}
 
 	msgID := flows.lastMsgID.Add(1)
+
+	if err := flows.publicationLog.Write(flow.Topic, msgID); err != nil {
+		return err
+	}
 
 	return flows.outbox.Enqueue(protocol.Data{
 		QoS:     flow.QoS,

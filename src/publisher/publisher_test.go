@@ -20,12 +20,14 @@ var testBrokerData = netip.MustParseAddrPort("127.0.0.1:7311")
 
 // fakeSender records sent datagrams, fails from failFromSend on, and reports pendingCounts in turn.
 type fakeSender struct {
-	mutex         sync.Mutex
-	sent          []protocol.Data
-	batches       [][]protocol.Data
-	failFromSend  int
-	pendingCounts []int
-	holdSend      chan struct{} // when non-nil, SendBatch blocks until closed
+	mutex            sync.Mutex
+	sent             []protocol.Data
+	batches          [][]protocol.Data
+	failFromSend     int
+	pendingCounts    []int
+	holdSend         chan struct{} // when non-nil, SendBatch blocks until closed
+	logPath          string        // when set, SendBatch records in sentBeforeLogged every item not yet in this log
+	sentBeforeLogged []string
 }
 
 func (sender *fakeSender) Send(peer netip.AddrPort, data protocol.Data) error {
@@ -38,6 +40,15 @@ func (sender *fakeSender) SendBatch(peer netip.AddrPort, batch []protocol.Data) 
 	}
 	sender.mutex.Lock()
 	defer sender.mutex.Unlock()
+	if sender.logPath != "" {
+		contents, _ := os.ReadFile(sender.logPath)
+		for _, data := range batch {
+			publication := " " + data.Topic + " " + strconv.Itoa(int(data.MsgID)) + "\n"
+			if !strings.Contains(string(contents), publication) {
+				sender.sentBeforeLogged = append(sender.sentBeforeLogged, strings.TrimSpace(publication))
+			}
+		}
+	}
 	if sender.failFromSend > 0 && len(sender.sent)+len(batch) >= sender.failFromSend {
 		return errors.New("send failed")
 	}
@@ -123,6 +134,7 @@ func TestPublishAndConfirmReportsReadLoopFailure(t *testing.T) {
 func TestPublishAllSendsAndLogsEveryMessageOnce(t *testing.T) {
 	sender := &fakeSender{}
 	flows, path := newTestPublisher(t, sender)
+	sender.logPath = path
 
 	err := flows.publishAll([]common.Flow{
 		{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 30, Rate: 2000},
@@ -134,6 +146,9 @@ func TestPublishAllSendsAndLogsEveryMessageOnce(t *testing.T) {
 
 	if len(sender.sent) != 50 {
 		t.Fatalf("expected 50 datagrams, got %d", len(sender.sent))
+	}
+	if len(sender.sentBeforeLogged) > 0 {
+		t.Fatalf("sent before being logged: %v", sender.sentBeforeLogged)
 	}
 
 	var msgIDs []uint32
@@ -196,22 +211,19 @@ func TestPublishFlowStopsAtSendFailure(t *testing.T) {
 	flows, path := newTestPublisher(t, sender)
 
 	err := flows.publishAll([]common.Flow{
-		{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 10, Rate: 2000},
+		{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 1000, Rate: 2000},
 	})
 	if err == nil {
 		t.Fatal("expected the send error")
 	}
 
-	var sentPublications []string
-	for _, data := range sender.sent {
-		sentPublications = append(sentPublications, data.Topic+" "+strconv.Itoa(int(data.MsgID)))
-	}
-
 	logged := loggedPublications(t, path)
-	if !slices.Equal(logged, sentPublications) {
-		t.Fatalf("expected logged %v to match sent %v", logged, sentPublications)
+	for _, data := range sender.sent {
+		if publication := data.Topic + " " + strconv.Itoa(int(data.MsgID)); !slices.Contains(logged, publication) {
+			t.Fatalf("%s was sent but not logged; log: %v", publication, logged)
+		}
 	}
-	if len(logged) >= 10 {
+	if len(logged) >= 1000 {
 		t.Fatalf("flow did not stop on send failure, logged %d messages", len(logged))
 	}
 }
