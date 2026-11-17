@@ -18,7 +18,6 @@ type EventTransport interface {
 	AddPeer(peer netip.AddrPort)
 	RemovePeer(peer netip.AddrPort)
 	WaitForWindow(peer netip.AddrPort) error
-	Send(peer netip.AddrPort, data protocol.Data) error
 	SendBatch(peer netip.AddrPort, batch []protocol.Data) error
 	Unacked(peer netip.AddrPort) (int, time.Time)
 	Close() error
@@ -171,19 +170,17 @@ func (broker *Broker) SubscriberSender(subscriber *SubscriberSession) {
 			return
 		}
 
-		batch := subscriber.DrainQueue(publication, 1350)
-
-		var active []protocol.Data
-		for _, item := range batch {
-			if broker.trie.IsSubscribed(subscriber, item.Topic) {
-				active = append(active, item)
+		var stillSubscribed []protocol.Data
+		for _, queued := range subscriber.FillBundle(publication) {
+			if broker.trie.IsSubscribed(subscriber, queued.Topic) {
+				stillSubscribed = append(stillSubscribed, queued)
 			}
 		}
-		if len(active) == 0 {
+		if len(stillSubscribed) == 0 {
 			continue
 		}
 
-		if err := broker.transport.SendBatch(subscriber.dataAddr, active); err != nil {
+		if err := broker.transport.SendBatch(subscriber.dataAddr, stillSubscribed); err != nil {
 			return
 		}
 	}

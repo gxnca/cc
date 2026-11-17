@@ -30,10 +30,6 @@ type fakeSender struct {
 	sentBeforeLogged []string
 }
 
-func (sender *fakeSender) Send(peer netip.AddrPort, data protocol.Data) error {
-	return sender.SendBatch(peer, []protocol.Data{data})
-}
-
 func (sender *fakeSender) SendBatch(peer netip.AddrPort, batch []protocol.Data) error {
 	if sender.holdSend != nil {
 		<-sender.holdSend
@@ -285,16 +281,14 @@ func TestWaitForConfirmation(t *testing.T) {
 	}
 }
 
-// TestPublisher_BundlesOpportunistically proves that when multiple flows enqueue publications
-// while a previous transmission is held (simulating window congestion), they are bundled together.
-func TestPublisher_BundlesOpportunistically(t *testing.T) {
+// TestPublishAllBundlesWhatQueuesWhileSending holds the first send, so the publications queued meanwhile must go out together.
+func TestPublishAllBundlesWhatQueuesWhileSending(t *testing.T) {
 	hold := make(chan struct{})
 	sender := &fakeSender{holdSend: hold}
 	flows, _ := newTestPublisher(t, sender)
 
 	published := make(chan error, 1)
 	go func() {
-		// Run 3 flows in parallel with 1 message each
 		published <- flows.publishAll([]common.Flow{
 			{Topic: "flow/1", QoS: protocol.G1, Count: 1, Rate: 1000},
 			{Topic: "flow/2", QoS: protocol.G1, Count: 1, Rate: 1000},
@@ -302,34 +296,22 @@ func TestPublisher_BundlesOpportunistically(t *testing.T) {
 		}, time.Second)
 	}()
 
-	// Wait briefly for flows to enqueue their publications while held
 	time.Sleep(20 * time.Millisecond)
-
-	// Release hold
 	close(hold)
 
 	select {
 	case err := <-published:
 		if err != nil {
-			t.Fatalf("publishAll failed: %v", err)
+			t.Fatalf("publishAll: %v", err)
 		}
 	case <-time.After(500 * time.Millisecond):
-		t.Fatal("publishAll timed out")
+		t.Fatal("publishAll did not return")
 	}
 
 	if len(sender.sent) != 3 {
-		t.Fatalf("expected 3 items sent, got %d", len(sender.sent))
+		t.Fatalf("sent %d publications, want 3", len(sender.sent))
 	}
-
-	// At least one batch must contain > 1 items (bundled!)
-	bundled := false
-	for _, b := range sender.batches {
-		if len(b) > 1 {
-			bundled = true
-			break
-		}
-	}
-	if !bundled {
-		t.Fatalf("expected opportunistic bundling into batches of > 1 item, but got batches: %+v", sender.batches)
+	if !slices.ContainsFunc(sender.batches, func(batch []protocol.Data) bool { return len(batch) > 1 }) {
+		t.Fatalf("no publications sent together: %+v", sender.batches)
 	}
 }

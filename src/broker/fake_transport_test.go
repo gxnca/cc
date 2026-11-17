@@ -3,6 +3,7 @@ package broker
 import (
 	"errors"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -12,7 +13,6 @@ import (
 // fakeTransport records sent datagrams and reports unacked state set by the test.
 type fakeTransport struct {
 	mutex   sync.Mutex
-	sent    []protocol.Data
 	batches [][]protocol.Data
 	unacked map[netip.AddrPort]unackedState
 	closed  bool
@@ -33,15 +33,10 @@ func newFakeTransport() *fakeTransport {
 func (fake *fakeTransport) AddPeer(peer netip.AddrPort)    {}
 func (fake *fakeTransport) RemovePeer(peer netip.AddrPort) {}
 
-// Send encodes like the real transport, so invalid datagrams fail here too.
-func (fake *fakeTransport) Send(peer netip.AddrPort, data protocol.Data) error {
-	return fake.SendBatch(peer, []protocol.Data{data})
-}
-
-// SendBatch records the batch and appends individual items to sent.
+// SendBatch encodes like the real transport, so invalid datagrams fail here too, and records the batch.
 func (fake *fakeTransport) SendBatch(peer netip.AddrPort, batch []protocol.Data) error {
-	for _, item := range batch {
-		if _, err := item.Encode(); err != nil {
+	for _, publication := range batch {
+		if _, err := publication.Encode(); err != nil {
 			return err
 		}
 	}
@@ -50,7 +45,6 @@ func (fake *fakeTransport) SendBatch(peer netip.AddrPort, batch []protocol.Data)
 	if fake.closed {
 		return errors.New("transport closed")
 	}
-	fake.sent = append(fake.sent, batch...)
 	fake.batches = append(fake.batches, append([]protocol.Data(nil), batch...))
 	return nil
 }
@@ -91,22 +85,16 @@ func (fake *fakeTransport) Close() error {
 	return nil
 }
 
-// SentData returns a copy of every datagram sent so far.
+// SentData returns every publication sent so far, in order.
 func (fake *fakeTransport) SentData() []protocol.Data {
-	fake.mutex.Lock()
-	defer fake.mutex.Unlock()
-	return append([]protocol.Data(nil), fake.sent...)
+	return slices.Concat(fake.SentBatches()...)
 }
 
 // SentBatches returns a copy of every batch sent so far.
 func (fake *fakeTransport) SentBatches() [][]protocol.Data {
 	fake.mutex.Lock()
 	defer fake.mutex.Unlock()
-	copied := make([][]protocol.Data, len(fake.batches))
-	for i, b := range fake.batches {
-		copied[i] = append([]protocol.Data(nil), b...)
-	}
-	return copied
+	return slices.Clone(fake.batches)
 }
 
 // SetUnacked sets what Unacked reports for peer.

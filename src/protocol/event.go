@@ -14,14 +14,19 @@ const (
 )
 
 const (
-	dataHeaderLength   = 10
-	ackLength          = 5
-	bundleHeaderLength = 7 // 1 byte type + 4 bytes seq + 2 bytes count
+	dataHeaderLength         = 10
+	ackLength                = 5
+	bundleHeaderLength       = 7 // type(1) seq(4) count(2)
+	bundleRecordHeaderLength = 8 // qos(1) msg_id(4) topic_len(1) payload_len(2)
+
+	// MaxBundleLength keeps a BUNDLE well under the 1472 bytes of UDP payload a 1500-byte MTU allows, so it is never fragmented.
+	MaxBundleLength = 1350
+
 	// maxDatagramLength is the largest UDP payload over IPv4 (65535 - 20 IP - 8 UDP).
 	maxDatagramLength = 65507
 )
 
-// Event is Data or Ack; the unexported method seals it.
+// Event is Data, Ack or Bundle; the unexported method seals it.
 type Event interface {
 	isEvent()
 }
@@ -40,11 +45,26 @@ type Ack struct {
 	Seq uint32
 }
 
-// Bundle carries multiple publications in a single datagram.
-// Seq is the transport sequence number for the entire bundle.
+// Bundle carries several publications in one datagram, with one Seq for all of them.
 type Bundle struct {
 	Seq   uint32
 	Items []Data
+}
+
+// BundleFit returns how many of next, in order, fit in one BUNDLE after first without passing MaxBundleLength.
+func BundleFit(first Data, next []Data) int {
+	bundleLength := bundleHeaderLength + bundleRecordLength(first)
+	for fitting, publication := range next {
+		bundleLength += bundleRecordLength(publication)
+		if bundleLength > MaxBundleLength {
+			return fitting
+		}
+	}
+	return len(next)
+}
+
+func bundleRecordLength(data Data) int {
+	return bundleRecordHeaderLength + len(data.Topic) + len(data.Payload)
 }
 
 func (Data) isEvent()   {}
@@ -100,7 +120,7 @@ func (bundle Bundle) Encode() ([]byte, error) {
 		if len(item.Payload) > 65535 {
 			return nil, fmt.Errorf("protocol: BUNDLE item payload length %d, max 65535", len(item.Payload))
 		}
-		datagramLength += 8 + len(item.Topic) + len(item.Payload)
+		datagramLength += bundleRecordLength(item)
 	}
 	if datagramLength > maxDatagramLength {
 		return nil, fmt.Errorf("protocol: BUNDLE of %d bytes, max %d", datagramLength, maxDatagramLength)
@@ -166,7 +186,7 @@ func decodeData(qos QoS, datagram []byte) (Event, error) {
 	}, nil
 }
 
-// decodeBundle unpacks a BUNDLE datagram into a Bundle containing multiple Data publications.
+// decodeBundle parses a BUNDLE; every record gets the BUNDLE's seq.
 func decodeBundle(datagram []byte) (Event, error) {
 	if len(datagram) < bundleHeaderLength {
 		return nil, malformed("BUNDLE of %d bytes, need at least %d", len(datagram), bundleHeaderLength)
@@ -177,22 +197,21 @@ func decodeBundle(datagram []byte) (Event, error) {
 	items := make([]Data, 0, count)
 
 	offset := bundleHeaderLength
-	for i := range count {
-		// Minimum record header: 1 (QoS) + 4 (MsgID) + 1 (TopicLen) = 6 bytes
+	for record := range count {
 		if offset+6 > len(datagram) {
-			return nil, malformed("BUNDLE record %d starts beyond datagram end at offset %d of %d", i, offset, len(datagram))
+			return nil, malformed("BUNDLE record %d starts beyond datagram end at offset %d of %d", record, offset, len(datagram))
 		}
 
 		qos := QoS(datagram[offset])
 		if !qos.valid() {
-			return nil, malformed("BUNDLE record %d invalid qos %d", i, qos)
+			return nil, malformed("BUNDLE record %d invalid qos %d", record, qos)
 		}
 		msgID := binary.BigEndian.Uint32(datagram[offset+1 : offset+5])
 		topicLen := int(datagram[offset+5])
 		offset += 6
 
 		if offset+topicLen+2 > len(datagram) {
-			return nil, malformed("BUNDLE record %d topic/payload header beyond datagram end", i)
+			return nil, malformed("BUNDLE record %d topic/payload header beyond datagram end", record)
 		}
 		topic := string(datagram[offset : offset+topicLen])
 		offset += topicLen
@@ -201,7 +220,7 @@ func decodeBundle(datagram []byte) (Event, error) {
 		offset += 2
 
 		if offset+payloadLen > len(datagram) {
-			return nil, malformed("BUNDLE record %d payload ends at %d of %d", i, offset+payloadLen, len(datagram))
+			return nil, malformed("BUNDLE record %d payload ends at %d of %d", record, offset+payloadLen, len(datagram))
 		}
 		payload := bytes.Clone(datagram[offset : offset+payloadLen])
 		offset += payloadLen

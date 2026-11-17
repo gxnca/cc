@@ -207,8 +207,7 @@ func TestBroker_SubscriberSender_SkipsFilterCancelledDuringWindowWait(t *testing
 	}
 }
 
-// TestBroker_SubscriberSender_Bundling verifies that multiple publications waiting
-// during a window pause are bundled into a single batch transmission.
+// TestBroker_SubscriberSender_Bundling checks that publications queued while the sender waits for the window go out in order as one BUNDLE.
 func TestBroker_SubscriberSender_Bundling(t *testing.T) {
 	testBroker := createTestBroker()
 	fake := testBroker.transport.(*fakeTransport)
@@ -220,12 +219,10 @@ func TestBroker_SubscriberSender_Bundling(t *testing.T) {
 	defer subscriber.Close()
 	testBroker.trie.AddSubscription(subscriber, "metrics/*", protocol.G1)
 
-	// Hold the transport window so the sender blocks after dequeuing the first item
 	reached, release := fake.HoldNextWindowWait()
 
-	// Enqueue 4 items
-	for i := uint32(1); i <= 4; i++ {
-		subscriber.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: i, Topic: "metrics/temp"})
+	for msgID := uint32(1); msgID <= 4; msgID++ {
+		subscriber.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: msgID, Topic: "metrics/temp"})
 	}
 
 	go testBroker.SubscriberSender(subscriber)
@@ -237,10 +234,8 @@ func TestBroker_SubscriberSender_Bundling(t *testing.T) {
 		t.Fatal("sender did not reach window wait")
 	}
 
-	// While blocked, enqueue 1 more item
 	subscriber.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: 5, Topic: "metrics/temp"})
 
-	// Unblock window
 	close(release)
 	time.Sleep(50 * time.Millisecond)
 
@@ -251,9 +246,9 @@ func TestBroker_SubscriberSender_Bundling(t *testing.T) {
 	if len(batches[0]) != 5 {
 		t.Fatalf("expected 5 items bundled together in the single batch, got %d", len(batches[0]))
 	}
-	for i, item := range batches[0] {
-		if item.MsgID != uint32(i+1) {
-			t.Errorf("batch[%d].MsgID = %d, want %d", i, item.MsgID, i+1)
+	for index, publication := range batches[0] {
+		if publication.MsgID != uint32(index+1) {
+			t.Errorf("batch[%d].MsgID = %d, want %d", index, publication.MsgID, index+1)
 		}
 	}
 }

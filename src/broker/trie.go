@@ -91,17 +91,7 @@ func (t *Trie) Match(topic string, pubQoS protocol.QoS) map[*SubscriberSession]p
 
 	matches := make(map[*SubscriberSession]protocol.QoS)
 	current := t.root
-	remaining := topic
-
-	for remaining != "" {
-		part := remaining
-		if idx := strings.IndexByte(remaining, '/'); idx >= 0 {
-			part = remaining[:idx]
-			remaining = remaining[idx+1:]
-		} else {
-			remaining = ""
-		}
-
+	for part := range strings.SplitSeq(topic, "/") {
 		child, ok := current.children[part]
 		if !ok {
 			break
@@ -122,30 +112,20 @@ func (t *Trie) Match(topic string, pubQoS protocol.QoS) map[*SubscriberSession]p
 	return matches
 }
 
-// IsSubscribed reports whether sub has at least one active filter matching topic, without allocating a map.
-func (t *Trie) IsSubscribed(sub *SubscriberSession, topic string) bool {
+// IsSubscribed reports whether subscriber has a filter matching topic; unlike Match it builds no map.
+func (t *Trie) IsSubscribed(subscriber *SubscriberSession, topic string) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
 	current := t.root
-	remaining := topic
-
-	for remaining != "" {
-		part := remaining
-		if idx := strings.IndexByte(remaining, '/'); idx >= 0 {
-			part = remaining[:idx]
-			remaining = remaining[idx+1:]
-		} else {
-			remaining = ""
-		}
-
+	for part := range strings.SplitSeq(topic, "/") {
 		child, ok := current.children[part]
 		if !ok {
 			return false
 		}
 		current = child
 
-		if _, exists := current.subs[sub]; exists {
+		if _, exists := current.subs[subscriber]; exists {
 			return true
 		}
 	}

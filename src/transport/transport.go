@@ -147,39 +147,27 @@ func (connection *Conn) WaitForWindow(address netip.AddrPort) error {
 // retransmissions time out; then it is dropped from pending (it no longer
 // counts in Unacked). A failed write is retried the same way, so it is not an error.
 func (connection *Conn) Send(to netip.AddrPort, publication protocol.Data) error {
-	to = norm(to)
-	connection.mu.Lock()
-	defer connection.mu.Unlock()
-	destination, err := connection.waitForSlot(to)
-	if err != nil {
-		return err
-	}
-	publication.Seq = destination.next
-	encoded, err := publication.Encode()
-	if err != nil {
-		return err
-	}
-	destination.next++
-	seq := publication.Seq
-	now := time.Now()
-	waitingDatagram := &pending{encoded: encoded, sentAt: now, lastSent: now, interval: destination.rto}
-	waitingDatagram.timer = time.AfterFunc(waitingDatagram.interval, func() { connection.timeout(to, destination, seq) })
-	destination.pending[seq] = waitingDatagram
-	// A failed write stays pending: the retransmission timer retries it.
-	connection.pc.WriteTo(encoded, net.UDPAddrFromAddrPort(to))
-	return nil
+	return connection.send(to, func(seq uint32) ([]byte, error) {
+		publication.Seq = seq
+		return publication.Encode()
+	})
 }
 
-// SendBatch sends multiple publications to 'to'. If len(batch) == 1, it sends a single DATA datagram.
-// If len(batch) > 1, it bundles them into a single BUNDLE datagram with a single Seq.
-func (connection *Conn) SendBatch(to netip.AddrPort, batch []protocol.Data) error {
-	if len(batch) == 0 {
+// SendBatch is Send for several publications at once: one goes as DATA, more as one BUNDLE with a single seq.
+func (connection *Conn) SendBatch(to netip.AddrPort, publications []protocol.Data) error {
+	switch len(publications) {
+	case 0:
 		return nil
+	case 1:
+		return connection.Send(to, publications[0])
 	}
-	if len(batch) == 1 {
-		return connection.Send(to, batch[0])
-	}
+	return connection.send(to, func(seq uint32) ([]byte, error) {
+		return protocol.Bundle{Seq: seq, Items: publications}.Encode()
+	})
+}
 
+// send waits for a window slot, encodes the datagram with the peer's next seq, sends it and starts its retransmission timer.
+func (connection *Conn) send(to netip.AddrPort, encode func(seq uint32) ([]byte, error)) error {
 	to = norm(to)
 	connection.mu.Lock()
 	defer connection.mu.Unlock()
@@ -188,11 +176,7 @@ func (connection *Conn) SendBatch(to netip.AddrPort, batch []protocol.Data) erro
 		return err
 	}
 	seq := destination.next
-	bundle := protocol.Bundle{
-		Seq:   seq,
-		Items: batch,
-	}
-	encoded, err := bundle.Encode()
+	encoded, err := encode(seq)
 	if err != nil {
 		return err
 	}
@@ -201,6 +185,7 @@ func (connection *Conn) SendBatch(to netip.AddrPort, batch []protocol.Data) erro
 	waitingDatagram := &pending{encoded: encoded, sentAt: now, lastSent: now, interval: destination.rto}
 	waitingDatagram.timer = time.AfterFunc(waitingDatagram.interval, func() { connection.timeout(to, destination, seq) })
 	destination.pending[seq] = waitingDatagram
+	// A failed write stays pending: the retransmission timer retries it.
 	connection.pc.WriteTo(encoded, net.UDPAddrFromAddrPort(to))
 	return nil
 }
@@ -309,8 +294,8 @@ func (connection *Conn) Serve(deliver func(from netip.AddrPort, publication prot
 				continue
 			}
 			connection.pc.WriteTo(protocol.Ack{Seq: event.Seq}.Encode(), source)
-			for _, item := range event.Items {
-				deliver(from, item)
+			for _, publication := range event.Items {
+				deliver(from, publication)
 			}
 		}
 	}

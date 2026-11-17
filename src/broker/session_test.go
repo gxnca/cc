@@ -3,6 +3,7 @@ package broker
 import (
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -94,99 +95,33 @@ func TestSubscriberSession_CloseIdempotence(t *testing.T) {
 	}
 }
 
-// TestSubscriberSession_DrainQueue verifies that DrainQueue gathers only items that fit within maxBytes.
-func TestSubscriberSession_DrainQueue(t *testing.T) {
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
+// TestSubscriberSession_FillBundleStopsAtMaxBundleLength fills a BUNDLE from the queue in order and leaves what does not fit queued.
+func TestSubscriberSession_FillBundleStopsAtMaxBundleLength(t *testing.T) {
+	sessionEnd, peerEnd := net.Pipe()
+	defer sessionEnd.Close()
+	defer peerEnd.Close()
+	subscriber := NewSubscriberSession("sub1", sessionEnd, netip.MustParseAddrPort("127.0.0.1:9001"))
 
-	sub := NewSubscriberSession("subDrain", c1, netip.MustParseAddrPort("127.0.0.1:9001"))
-
-	// Create 5 items with known byte sizes:
-	// item size = 8 + len(Topic) + len(Payload)
-	// topic "t" (1 byte), payload "12345" (5 bytes) => 8 + 1 + 5 = 14 bytes per item.
-	// bundleHeaderLength = 7.
-	// So first item alone in bundle: 7 + 14 = 21 bytes.
-	// 2 items: 7 + 14 + 14 = 35 bytes.
-	// 3 items: 7 + 14*3 = 49 bytes.
-	for i := uint32(0); i < 5; i++ {
-		sub.Enqueue(protocol.Data{MsgID: i, Topic: "t", Payload: []byte("12345")})
+	// 7 + 2*609 = 1225 bytes fit in MaxBundleLength, a third 609-byte record does not
+	payload := make([]byte, 600)
+	for msgID := uint32(1); msgID <= 4; msgID++ {
+		subscriber.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: msgID, Topic: "t", Payload: payload})
 	}
 
-	first, ok := sub.Dequeue()
-	if !ok || first.MsgID != 0 {
-		t.Fatalf("unexpected first dequeue: ok=%v, msgID=%d", ok, first.MsgID)
-	}
-
-	// DrainQueue with maxBytes = 40 bytes: fits first (21) + 1 item (35 bytes).
-	// Item 2 would need 49 > 40 bytes, so it should not be included.
-	batch1 := sub.DrainQueue(first, 40)
-	if len(batch1) != 2 {
-		t.Fatalf("batch1 len = %d, want 2", len(batch1))
-	}
-	if batch1[0].MsgID != 0 || batch1[1].MsgID != 1 {
-		t.Fatalf("batch1 items: %v, want MsgID 0 and 1", batch1)
-	}
-
-	// Next Dequeue gets item 2
-	second, ok := sub.Dequeue()
-	if !ok || second.MsgID != 2 {
-		t.Fatalf("unexpected second dequeue: ok=%v, msgID=%d", ok, second.MsgID)
-	}
-
-	// Drain remaining with large maxBytes
-	batch2 := sub.DrainQueue(second, 1000)
-	if len(batch2) != 3 {
-		t.Fatalf("batch2 len = %d, want 3", len(batch2))
-	}
-	if batch2[0].MsgID != 2 || batch2[1].MsgID != 3 || batch2[2].MsgID != 4 {
-		t.Fatalf("batch2 items: %v, want MsgID 2, 3, 4", batch2)
-	}
-}
-
-// TestSubscriberSession_DequeueBatch verifies DequeueBatch blocks on empty and bounds batch size.
-func TestSubscriberSession_DequeueBatch(t *testing.T) {
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-
-	sub := NewSubscriberSession("subBatch", c1, netip.MustParseAddrPort("127.0.0.1:9001"))
-
-	for i := uint32(0); i < 6; i++ {
-		sub.Enqueue(protocol.Data{MsgID: i, Topic: "t", Payload: []byte("12345")})
-	}
-
-	// Each item is 14 bytes. Header is 7 bytes.
-	// maxBytes = 36 fits 2 items (7 + 14 + 14 = 35 <= 36).
-	batch, ok := sub.DequeueBatch(36)
-	if !ok || len(batch) != 2 {
-		t.Fatalf("DequeueBatch ok=%v, len=%d (want 2)", ok, len(batch))
-	}
-	if batch[0].MsgID != 0 || batch[1].MsgID != 1 {
-		t.Fatalf("unexpected batch items: %+v", batch)
-	}
-
-	// Drain remaining 4 items with maxBytes = 1000
-	remaining, ok := sub.DequeueBatch(1000)
-	if !ok || len(remaining) != 4 {
-		t.Fatalf("DequeueBatch remaining ok=%v, len=%d (want 4)", ok, len(remaining))
-	}
-
-	// DequeueBatch on empty queue: Close wakes it up and returns false
-	stopped := make(chan struct{})
-	go func() {
-		_, ok := sub.DequeueBatch(1000)
-		if !ok {
-			close(stopped)
+	msgIDs := func(publications []protocol.Data) []uint32 {
+		var ids []uint32
+		for _, publication := range publications {
+			ids = append(ids, publication.MsgID)
 		}
-	}()
+		return ids
+	}
 
-	time.Sleep(10 * time.Millisecond)
-	sub.Close()
-
-	select {
-	case <-stopped:
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("DequeueBatch did not wake on Close")
+	first, _ := subscriber.Dequeue()
+	if got := msgIDs(subscriber.FillBundle(first)); !slices.Equal(got, []uint32{1, 2}) {
+		t.Fatalf("first bundle has msg_ids %v, want [1 2]", got)
+	}
+	next, _ := subscriber.Dequeue()
+	if got := msgIDs(subscriber.FillBundle(next)); !slices.Equal(got, []uint32{3, 4}) {
+		t.Fatalf("second bundle has msg_ids %v, want [3 4]", got)
 	}
 }

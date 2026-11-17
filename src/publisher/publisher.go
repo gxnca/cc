@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,13 +15,10 @@ import (
 	"cc/transport"
 )
 
-const (
-	confirmationPollInterval = 20 * time.Millisecond
-)
+const confirmationPollInterval = 20 * time.Millisecond
 
 // eventSender is the part of transport.Conn this package uses, so tests can fake it.
 type eventSender interface {
-	Send(peer netip.AddrPort, data protocol.Data) error
 	SendBatch(peer netip.AddrPort, batch []protocol.Data) error
 	Unacked(peer netip.AddrPort) (int, time.Time)
 }
@@ -34,92 +32,75 @@ type flowPublisher struct {
 	outbox         *publisherOutbox
 }
 
-// publisherOutbox is an unbounded thread-safe FIFO queue for outgoing publications.
+// publisherOutbox queues publications between the flows and the dispatcher, so publications waiting for the window go out together as one BUNDLE.
 type publisherOutbox struct {
-	mu           sync.Mutex
-	items        []protocol.Data
+	mutex        sync.Mutex
+	queue        []protocol.Data
 	queueChanged *sync.Cond
 	closed       bool
-	err          error
+	err          error // first send failure; once set, the queue is dropped and Enqueue fails
 }
 
 func newPublisherOutbox() *publisherOutbox {
-	o := &publisherOutbox{}
-	o.queueChanged = sync.NewCond(&o.mu)
-	return o
+	outbox := &publisherOutbox{}
+	outbox.queueChanged = sync.NewCond(&outbox.mutex)
+	return outbox
 }
 
-func (o *publisherOutbox) Enqueue(data protocol.Data) error {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.err != nil {
-		return o.err
+func (outbox *publisherOutbox) Enqueue(publication protocol.Data) error {
+	outbox.mutex.Lock()
+	defer outbox.mutex.Unlock()
+	if outbox.err != nil {
+		return outbox.err
 	}
-	if o.closed {
+	if outbox.closed {
 		return errors.New("outbox closed")
 	}
-	o.items = append(o.items, data)
-	o.queueChanged.Signal()
+	outbox.queue = append(outbox.queue, publication)
+	outbox.queueChanged.Signal()
 	return nil
 }
 
-func (o *publisherOutbox) DequeueBatch(maxBytes int) ([]protocol.Data, bool) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
+// DequeueBundle blocks until something is queued and returns the oldest publications that fit in one BUNDLE; false once closed and empty, or after a send failure.
+func (outbox *publisherOutbox) DequeueBundle() ([]protocol.Data, bool) {
+	outbox.mutex.Lock()
+	defer outbox.mutex.Unlock()
 
-	for len(o.items) == 0 && !o.closed && o.err == nil {
-		o.queueChanged.Wait()
+	for len(outbox.queue) == 0 && !outbox.closed && outbox.err == nil {
+		outbox.queueChanged.Wait()
 	}
-	if o.err != nil {
+	if outbox.err != nil || len(outbox.queue) == 0 {
 		return nil, false
 	}
-	if len(o.items) == 0 && o.closed {
-		return nil, false
-	}
 
-	totalBytes := 7 // bundle header length
-	var count int
-	for _, item := range o.items {
-		itemBytes := 8 + len(item.Topic) + len(item.Payload)
-		if count > 0 && totalBytes+itemBytes > maxBytes {
-			break
-		}
-		totalBytes += itemBytes
-		count++
-	}
-
-	batch := make([]protocol.Data, count)
-	for i := 0; i < count; i++ {
-		batch[i] = o.items[i]
-		o.items[i] = protocol.Data{} // clear reference for GC
-	}
-	o.items = o.items[count:]
-	return batch, true
+	fitting := 1 + protocol.BundleFit(outbox.queue[0], outbox.queue[1:])
+	bundle := slices.Clone(outbox.queue[:fitting])
+	clear(outbox.queue[:fitting]) // lets the payloads be freed while the queue lives on
+	outbox.queue = outbox.queue[fitting:]
+	return bundle, true
 }
 
-func (o *publisherOutbox) Close() {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if !o.closed {
-		o.closed = true
-		o.queueChanged.Broadcast()
+func (outbox *publisherOutbox) Close() {
+	outbox.mutex.Lock()
+	defer outbox.mutex.Unlock()
+	outbox.closed = true
+	outbox.queueChanged.Broadcast()
+}
+
+func (outbox *publisherOutbox) SetError(err error) {
+	outbox.mutex.Lock()
+	defer outbox.mutex.Unlock()
+	if outbox.err == nil {
+		outbox.err = err
+		outbox.queue = nil
+		outbox.queueChanged.Broadcast()
 	}
 }
 
-func (o *publisherOutbox) SetError(err error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.err == nil {
-		o.err = err
-		o.items = nil
-		o.queueChanged.Broadcast()
-	}
-}
-
-func (o *publisherOutbox) Err() error {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.err
+func (outbox *publisherOutbox) Err() error {
+	outbox.mutex.Lock()
+	defer outbox.mutex.Unlock()
+	return outbox.err
 }
 
 // Run opens a session with the broker, publishes every flow and waits for the confirmations.
@@ -232,15 +213,14 @@ func (flows *flowPublisher) publishAll(configuredFlows []common.Flow, drain time
 	return nil
 }
 
-// runDispatcher drains publications from outbox in opportunistic batches and sends them via transport.
+// runDispatcher sends what the outbox holds, one BUNDLE at a time, until it is closed and empty.
 func (flows *flowPublisher) runDispatcher(outbox *publisherOutbox) error {
 	for {
-		batch, ok := outbox.DequeueBatch(1350)
+		bundle, ok := outbox.DequeueBundle()
 		if !ok {
 			return nil
 		}
-		err := flows.sender.SendBatch(flows.brokerData, batch)
-		if err != nil {
+		if err := flows.sender.SendBatch(flows.brokerData, bundle); err != nil {
 			outbox.SetError(err)
 			return err
 		}
@@ -265,9 +245,6 @@ func (flows *flowPublisher) publishFlow(flow common.Flow) error {
 
 // publish logs one message before queueing it, so the log line exists before any copy can reach a subscriber.
 func (flows *flowPublisher) publish(flow common.Flow) error {
-	if flows.outbox == nil {
-		flows.outbox = newPublisherOutbox()
-	}
 	if err := flows.outbox.Err(); err != nil {
 		return err
 	}
