@@ -131,9 +131,9 @@ func TestUnlimitedRetriesLastUntilPeerRemoved(t *testing.T) {
 
 	buffer := make([]byte, 1500)
 	silentPeerSocket.SetReadDeadline(time.Now().Add(2 * time.Second))
-	for copies := 0; copies < 10; copies++ {
+	for copies := 0; copies < 6; copies++ {
 		if _, _, err := silentPeerSocket.ReadFrom(buffer); err != nil {
-			t.Fatalf("got %d copies, want 10: %v", copies, err)
+			t.Fatalf("got %d copies, want 6: %v", copies, err)
 		}
 	}
 	if waiting, _ := connection.Unacked(silentPeer); waiting != 1 {
@@ -313,191 +313,155 @@ func TestDial(t *testing.T) {
 	}
 }
 
-func TestDynamicRTO_JacobsonKarn(t *testing.T) {
-	pc, _ := listen(t)
-	c := New(pc, Config{MaxRetries: 3})
-	defer c.Close()
+func TestUpdateRTT(t *testing.T) {
+	socket, _ := listen(t)
+	connection := New(socket, Config{MaxRetries: 3})
+	defer connection.Close()
+	peerAddress := netip.MustParseAddrPort("127.0.0.1:9999")
+	connection.AddPeer(peerAddress)
+	estimator := connection.peers[peerAddress]
 
-	peerAddr := netip.MustParseAddrPort("127.0.0.1:9999")
-	c.AddPeer(peerAddr)
-
-	p := c.peers[peerAddr]
-	if p == nil {
-		t.Fatal("peer not added")
-	}
-	if p.rto != 100*time.Millisecond {
-		t.Fatalf("initial rto = %v, want 100ms", p.rto)
-	}
-	if p.hasRTTSample {
-		t.Fatal("hasRTTSample should be false initially")
+	if estimator.rto != time.Second {
+		t.Fatalf("rto before any sample = %v, want 1s", estimator.rto)
 	}
 
-	// 1. First sample: 10ms
-	p.updateRTT(10 * time.Millisecond)
-	if p.srtt != 10*time.Millisecond {
-		t.Fatalf("srtt after 1st sample = %v, want 10ms", p.srtt)
-	}
-	if p.rttvar != 5*time.Millisecond {
-		t.Fatalf("rttvar after 1st sample = %v, want 5ms", p.rttvar)
-	}
-	// rto = 10ms + 3*5ms = 25ms
-	if p.rto != 25*time.Millisecond {
-		t.Fatalf("rto after 1st sample = %v, want 25ms", p.rto)
+	// First sample: srtt = 10, rttvar = 5, rto = 10 + 4*5
+	estimator.updateRTT(10 * time.Millisecond)
+	if estimator.srtt != 10*time.Millisecond || estimator.rttvar != 5*time.Millisecond || estimator.rto != 30*time.Millisecond {
+		t.Fatalf("1st sample: srtt=%v rttvar=%v rto=%v, want 10ms 5ms 30ms", estimator.srtt, estimator.rttvar, estimator.rto)
 	}
 
-	// 2. Second sample: 20ms
-	p.updateRTT(20 * time.Millisecond)
-	// diff = |10 - 20| = 10ms
-	// rttvar = (5ms + 10ms) / 2 = 7.5ms
-	// srtt = (3*10ms + 20ms) / 4 = 12.5ms
-	// rto = 12.5ms + 3*7.5ms = 35ms
-	wantSRTT := (10*time.Millisecond*3 + 20*time.Millisecond) / 4
-	wantRTTVAR := (5*time.Millisecond + 10*time.Millisecond) / 2
-	wantRTO := wantSRTT + 3*wantRTTVAR
-	if p.srtt != wantSRTT || p.rttvar != wantRTTVAR || p.rto != wantRTO {
-		t.Fatalf("2nd sample: srtt=%v, rttvar=%v, rto=%v (want %v, %v, %v)", p.srtt, p.rttvar, p.rto, wantSRTT, wantRTTVAR, wantRTO)
+	// rttvar = 3/4*5 + 1/4*|10-20| = 6.25, srtt = 7/8*10 + 1/8*20 = 11.25, rto = 11.25 + 4*6.25
+	estimator.updateRTT(20 * time.Millisecond)
+	if estimator.srtt != 11250*time.Microsecond || estimator.rttvar != 6250*time.Microsecond || estimator.rto != 36250*time.Microsecond {
+		t.Fatalf("2nd sample: srtt=%v rttvar=%v rto=%v, want 11.25ms 6.25ms 36.25ms", estimator.srtt, estimator.rttvar, estimator.rto)
 	}
 
-	// 3. Min/Max clamping
-	p.updateRTT(10 * time.Microsecond)
-	if p.rto < minRTO {
-		t.Fatalf("rto below minRTO: %v < %v", p.rto, minRTO)
+	testCases := []struct {
+		name    string
+		sample  time.Duration
+		wantRTO time.Duration
+	}{
+		{"tiny RTT is raised to minRTO", 100 * time.Microsecond, minRTO},
+		{"huge RTT is capped at maxRTO", 5 * time.Second, maxRTO},
 	}
-	p.updateRTT(10 * time.Second)
-	if p.rto > maxRTO {
-		t.Fatalf("rto above maxRTO: %v > %v", p.rto, maxRTO)
+	for _, testCase := range testCases {
+		fresh := &peer{}
+		fresh.updateRTT(testCase.sample)
+		if fresh.rto != testCase.wantRTO {
+			t.Fatalf("%s: rto = %v, want %v", testCase.name, fresh.rto, testCase.wantRTO)
+		}
 	}
 
-	// 4. Karn's Rule via ack()
-	c.mu.Lock()
-	p.rto = 30 * time.Millisecond
-	p.srtt = 15 * time.Millisecond
-	p.rttvar = 5 * time.Millisecond
-	// Add a datagram that suffered 1 timeout (retransmitted)
-	p.pending[1] = &pending{
-		encoded:  []byte{1, 2, 3},
-		sentAt:   time.Now().Add(-50 * time.Millisecond),
-		timeouts: 1, // retransmitted!
-		timer:    time.AfterFunc(time.Hour, func() {}),
+	connection.mu.Lock()
+	estimator.pending[1] = &pending{
+		encoded:         []byte{1, 2, 3},
+		sentAt:          time.Now().Add(-50 * time.Millisecond),
+		retransmissions: 1,
+		timer:           time.AfterFunc(time.Hour, func() {}),
 	}
-	c.mu.Unlock()
+	connection.mu.Unlock()
+	connection.ack(peerAddress, 1)
 
-	// Calling ack on this retransmitted datagram must NOT update srtt / rttvar
-	c.ack(peerAddr, 1)
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if p.rto != 30*time.Millisecond || p.srtt != 15*time.Millisecond {
-		t.Fatalf("Karn's rule violated: rto=%v, srtt=%v changed on retransmitted datagram", p.rto, p.srtt)
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	if estimator.srtt != 11250*time.Microsecond || estimator.rto != 36250*time.Microsecond {
+		t.Fatalf("ACK of a retransmitted datagram changed the estimate (Karn): srtt=%v rto=%v", estimator.srtt, estimator.rto)
 	}
 }
 
-func TestFastRetransmit_EdgeCases(t *testing.T) {
+func TestTimeoutDoublesIntervalUpToMaxRTO(t *testing.T) {
+	socket, _ := listen(t)
+	silentPeerSocket, silentPeer := listen(t)
+	defer silentPeerSocket.Close()
+	connection := New(socket, Config{MaxRetries: UnlimitedRetries})
+	defer connection.Close()
+	connection.AddPeer(silentPeer)
+	destination := connection.peers[silentPeer]
+	destination.rto = 100 * time.Millisecond
+
+	if err := connection.Send(silentPeer, protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/s1/temp"}); err != nil {
+		t.Fatal(err)
+	}
+	connection.mu.Lock()
+	destination.pending[0].timer.Stop()
+	connection.mu.Unlock()
+
+	for _, wantInterval := range []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, time.Second, time.Second} {
+		connection.timeout(silentPeer, destination, 0)
+		connection.mu.Lock()
+		gotInterval := destination.pending[0].interval
+		destination.pending[0].timer.Stop()
+		connection.mu.Unlock()
+		if gotInterval != wantInterval {
+			t.Fatalf("interval after a timeout = %v, want %v", gotInterval, wantInterval)
+		}
+	}
+}
+
+func TestFastRetransmit(t *testing.T) {
 	senderSocket, _ := listen(t)
-	receiverSocket, receiverAddr := listen(t)
-	defer senderSocket.Close()
+	receiverSocket, receiverAddress := listen(t)
 	defer receiverSocket.Close()
+	connection := New(senderSocket, Config{MaxRetries: 3})
+	defer connection.Close()
+	connection.AddPeer(receiverAddress)
+	destination := connection.peers[receiverAddress]
+	destination.updateRTT(10 * time.Millisecond)
+	destination.rto = time.Hour // only fast retransmits may resend in this test
 
-	// Use Config with MaxRetries and a long RTO for explicit edge-case triggers
-	c := New(senderSocket, Config{MaxRetries: 3})
-	defer c.Close()
-	c.AddPeer(receiverAddr)
-	p := c.peers[receiverAddr]
-	p.rto = time.Hour
-
-	// Establish realistic RTT: 10ms
-	p.updateRTT(10 * time.Millisecond)
-
-	// Send datagrams Seq 0, 1, 2
 	for seq := range uint32(3) {
-		pub := protocol.Data{QoS: protocol.G1, Seq: seq, MsgID: seq, Topic: "test/s/t", Payload: []byte{byte(seq)}}
-		if err := c.Send(receiverAddr, pub); err != nil {
+		publication := protocol.Data{QoS: protocol.G1, MsgID: seq, Topic: "test/s/t", Payload: []byte{byte(seq)}}
+		if err := connection.Send(receiverAddress, publication); err != nil {
 			t.Fatal(err)
 		}
 	}
-
-	// Receiver drains the 3 initial packets
-	buf := make([]byte, 1500)
+	buffer := make([]byte, 1500)
 	for range 3 {
 		receiverSocket.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		if _, _, err := receiverSocket.ReadFrom(buf); err != nil {
+		if _, _, err := receiverSocket.ReadFrom(buffer); err != nil {
 			t.Fatal(err)
 		}
 	}
-
-	// Seq 0 arrived and is confirmed normally
-	c.ack(receiverAddr, 0)
-
-	// Edge Case 1: If Seq 1 was sent VERY recently (< timeThreshold),
-	// receiving ACK(2) must NOT trigger Fast Retransmit yet (anti-reordering safeguard).
-	c.mu.Lock()
-	if p.pending[1] == nil {
-		c.mu.Unlock()
-		t.Fatal("pending[1] missing")
-	}
-	p.pending[1].lastSent = time.Now() // just sent 0ms ago
-	c.mu.Unlock()
-
-	c.ack(receiverAddr, 2)
-
-	// Receiver should NOT see a retransmission of Seq 1 immediately because it's too fresh
-	receiverSocket.SetReadDeadline(time.Now().Add(10 * time.Millisecond))
-	if _, _, err := receiverSocket.ReadFrom(buf); err == nil {
-		t.Fatal("Fast Retransmit fired prematurely on freshly sent datagram")
+	requireNothingResent := func(why string) {
+		t.Helper()
+		receiverSocket.SetReadDeadline(time.Now().Add(15 * time.Millisecond))
+		if _, _, err := receiverSocket.ReadFrom(buffer); err == nil {
+			t.Fatal(why)
+		}
 	}
 
-	// Edge Case 2: Now advance datagram 1's lastSent into the past (> timeThreshold)
-	c.mu.Lock()
-	if p.pending[1] == nil {
-		c.mu.Unlock()
-		t.Fatal("pending[1] missing before trigger")
-	}
-	timeThreshold := p.srtt * 9 / 8
-	p.pending[1].lastSent = time.Now().Add(-timeThreshold - 5*time.Millisecond)
-	c.mu.Unlock()
+	connection.ack(receiverAddress, 0)
+	connection.ack(receiverAddress, 2)
+	requireNothingResent("seq 1 resent before lossDelay passed since its send")
 
-	// Another ACK for a higher sequence arrives (e.g. ACK 3)
-	c.mu.Lock()
-	c.checkFastRetransmit(p, receiverAddr, 3)
-	c.mu.Unlock()
+	connection.mu.Lock()
+	destination.pending[1].lastSent = time.Now().Add(-destination.lossDelay() - 5*time.Millisecond)
+	intervalBefore := destination.pending[1].interval
+	connection.checkFastRetransmit(destination, receiverAddress, 3)
+	intervalAfter := destination.pending[1].interval
+	connection.mu.Unlock()
 
-	// Fast Retransmit MUST have fired!
 	receiverSocket.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	n, _, err := receiverSocket.ReadFrom(buf)
+	length, _, err := receiverSocket.ReadFrom(buffer)
 	if err != nil {
-		t.Fatalf("Fast Retransmit failed to re-send lost packet: %v", err)
+		t.Fatalf("seq 1 not resent after lossDelay: %v", err)
 	}
-	ev, err := protocol.DecodeEvent(buf[:n])
+	event, err := protocol.DecodeEvent(buffer[:length])
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, isData := ev.(protocol.Data)
-	if !isData || data.Seq != 1 {
-		t.Fatalf("Fast Retransmit resent %+v, want Seq 1", ev)
+	if data, isData := event.(protocol.Data); !isData || data.Seq != 1 {
+		t.Fatalf("resent %+v, want seq 1", event)
+	}
+	if intervalAfter != intervalBefore {
+		t.Fatalf("fast retransmit changed the timer interval from %v to %v; only a timer expiry doubles it", intervalBefore, intervalAfter)
 	}
 
-	// Edge Case 3: Anti-storm rate limiting:
-	// A subsequent ACK arriving immediately afterwards must NOT retransmit Seq 1 again!
-	c.mu.Lock()
-	c.checkFastRetransmit(p, receiverAddr, 4)
-	c.mu.Unlock()
-
-	receiverSocket.SetReadDeadline(time.Now().Add(15 * time.Millisecond))
-	if _, _, err := receiverSocket.ReadFrom(buf); err == nil {
-		t.Fatal("Anti-storm failed: Fast Retransmit resent datagram twice in the same RTT")
-	}
-
-	// Edge Case 4: Sequence number wrap-around handling:
-	// If ackedSeq is 2 and pending seq is 4294967290 (wrapped around),
-	// int32(2 - 4294967290) = 8 > 0 (correctly identified as older).
-	var acked uint32 = 2
-	var older uint32 = 4294967290
-	if int32(acked-older) <= 0 {
-		t.Fatal("Signed modulo comparison failed on wrap-around")
-	}
-	if int32(older-acked) >= 0 {
-		t.Fatal("Signed modulo comparison failed on wrap-around reverse")
-	}
+	connection.mu.Lock()
+	connection.checkFastRetransmit(destination, receiverAddress, 4)
+	connection.mu.Unlock()
+	requireNothingResent("seq 1 resent again before lossDelay passed since the fast retransmit")
 }
 
 func TestSendBatch_Bundling(t *testing.T) {

@@ -19,12 +19,6 @@ type Config struct {
 // UnlimitedRetries keeps retransmitting a datagram until its ACK arrives or its peer is removed.
 const UnlimitedRetries = -1
 
-const (
-	minRTO            = 1 * time.Millisecond
-	maxRTO            = 2500 * time.Millisecond
-	defaultInitialRTO = 100 * time.Millisecond
-)
-
 // window is the fixed number of unacked datagrams per peer; it does not shrink on loss, since loss here is random rather than congestion.
 const window = 8
 
@@ -44,19 +38,20 @@ type peer struct {
 	lastAck time.Time
 	cond    *sync.Cond // wakes goroutines waiting for this specific peer's window
 
-	// Dynamic RTO (Jacobson RFC 6298 adapted):
 	srtt         time.Duration
 	rttvar       time.Duration
+	latestRTT    time.Duration
 	rto          time.Duration
 	hasRTTSample bool
 }
 
 type pending struct {
-	encoded  []byte
-	sentAt   time.Time // first send; retransmissions keep it
-	lastSent time.Time // last send/retransmit timestamp for anti-storm RTT limiting
-	timeouts int
-	timer    *time.Timer
+	encoded         []byte
+	sentAt          time.Time     // first send; retransmissions keep it
+	lastSent        time.Time     // last send, retransmissions included
+	retransmissions int           // timer expiries and fast retransmits
+	interval        time.Duration // timer delay, doubled on each expiry up to maxRTO
+	timer           *time.Timer
 }
 
 func (destination *peer) stop() {
@@ -103,8 +98,7 @@ func (connection *Conn) AddPeer(address netip.AddrPort) {
 		connection.peers[address] = &peer{
 			pending: map[uint32]*pending{},
 			cond:    sync.NewCond(&connection.mu),
-			rto:     defaultInitialRTO,
-			rttvar:  defaultInitialRTO / 2,
+			rto:     initialRTO,
 		}
 	}
 }
@@ -149,7 +143,7 @@ func (connection *Conn) WaitForWindow(address netip.AddrPort) error {
 
 // Send sets publication.Seq to the next seq for to, blocks while to already has window
 // unacked datagrams, sends and returns. The datagram is resent with the same
-// seq every RTO until its ACK arrives, its peer is removed or MaxRetries
+// seq, waiting the peer's RTO and then double each time, until its ACK arrives, its peer is removed or MaxRetries
 // retransmissions time out; then it is dropped from pending (it no longer
 // counts in Unacked). A failed write is retried the same way, so it is not an error.
 func (connection *Conn) Send(to netip.AddrPort, publication protocol.Data) error {
@@ -168,12 +162,8 @@ func (connection *Conn) Send(to netip.AddrPort, publication protocol.Data) error
 	destination.next++
 	seq := publication.Seq
 	now := time.Now()
-	waitingDatagram := &pending{encoded: encoded, sentAt: now, lastSent: now}
-	currentRTO := destination.rto
-	if currentRTO < minRTO {
-		currentRTO = minRTO
-	}
-	waitingDatagram.timer = time.AfterFunc(currentRTO, func() { connection.timeout(to, destination, seq) })
+	waitingDatagram := &pending{encoded: encoded, sentAt: now, lastSent: now, interval: destination.rto}
+	waitingDatagram.timer = time.AfterFunc(waitingDatagram.interval, func() { connection.timeout(to, destination, seq) })
 	destination.pending[seq] = waitingDatagram
 	// A failed write stays pending: the retransmission timer retries it.
 	connection.pc.WriteTo(encoded, net.UDPAddrFromAddrPort(to))
@@ -208,12 +198,8 @@ func (connection *Conn) SendBatch(to netip.AddrPort, batch []protocol.Data) erro
 	}
 	destination.next++
 	now := time.Now()
-	waitingDatagram := &pending{encoded: encoded, sentAt: now, lastSent: now}
-	currentRTO := destination.rto
-	if currentRTO < minRTO {
-		currentRTO = minRTO
-	}
-	waitingDatagram.timer = time.AfterFunc(currentRTO, func() { connection.timeout(to, destination, seq) })
+	waitingDatagram := &pending{encoded: encoded, sentAt: now, lastSent: now, interval: destination.rto}
+	waitingDatagram.timer = time.AfterFunc(waitingDatagram.interval, func() { connection.timeout(to, destination, seq) })
 	destination.pending[seq] = waitingDatagram
 	connection.pc.WriteTo(encoded, net.UDPAddrFromAddrPort(to))
 	return nil
@@ -226,20 +212,16 @@ func (connection *Conn) timeout(to netip.AddrPort, destination *peer, seq uint32
 	if waitingDatagram == nil { // acked, peer removed or conn closed meanwhile
 		return
 	}
-	waitingDatagram.timeouts++
-	if connection.cfg.MaxRetries != UnlimitedRetries && waitingDatagram.timeouts > connection.cfg.MaxRetries {
+	waitingDatagram.retransmissions++
+	if connection.cfg.MaxRetries != UnlimitedRetries && waitingDatagram.retransmissions > connection.cfg.MaxRetries {
 		delete(destination.pending, seq)
 		destination.cond.Signal()
 		return
 	}
 	waitingDatagram.lastSent = time.Now()
 	connection.pc.WriteTo(waitingDatagram.encoded, net.UDPAddrFromAddrPort(to)) // on error the next timeout retries
-	backoffMultiplier := time.Duration(1 << min(waitingDatagram.timeouts, 6))
-	backoffRTO := destination.rto * backoffMultiplier
-	if backoffRTO > maxRTO {
-		backoffRTO = maxRTO
-	}
-	waitingDatagram.timer.Reset(backoffRTO)
+	waitingDatagram.interval = min(2*waitingDatagram.interval, maxRTO)
+	waitingDatagram.timer.Reset(waitingDatagram.interval)
 }
 
 // Unacked returns how many datagrams to address wait for an ACK and when that
@@ -274,8 +256,8 @@ func (connection *Conn) ack(from netip.AddrPort, seq uint32) {
 	sender.lastAck = time.Now()
 	if acked := sender.pending[seq]; acked != nil {
 		acked.timer.Stop()
-		// Karn's Algorithm: do not compute RTT on retransmitted datagrams
-		if acked.timeouts == 0 {
+		// Karn: the ACK of a retransmitted datagram is ambiguous, so it gives no sample
+		if acked.retransmissions == 0 {
 			sender.updateRTT(time.Since(acked.sentAt))
 		}
 		delete(sender.pending, seq)
