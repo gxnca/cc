@@ -206,12 +206,10 @@ func TestWaitForWindow(t *testing.T) {
 	waitResult := make(chan error, 1)
 	startWait := func() { go func() { waitResult <- connection.WaitForWindow(silentPeer) }() }
 
-	// Send 2 publications to exhaust initialWindow (2)
-	if err := connection.Send(silentPeer, publication); err != nil {
-		t.Fatal(err)
-	}
-	if err := connection.Send(silentPeer, publication); err != nil {
-		t.Fatal(err)
+	for range window {
+		if err := connection.Send(silentPeer, publication); err != nil {
+			t.Fatal(err)
+		}
 	}
 	startWait()
 	select {
@@ -233,6 +231,46 @@ func TestWaitForWindow(t *testing.T) {
 	if err := <-waitResult; err == nil {
 		t.Fatal("after RemovePeer: wait returned nil, want an error")
 	}
+}
+
+func TestWindowDoesNotShrinkAfterRetransmissions(t *testing.T) {
+	socket, _ := listen(t)
+	silentPeerSocket, silentPeer := listen(t)
+	defer silentPeerSocket.Close()
+	connection := New(socket, Config{MaxRetries: UnlimitedRetries})
+	defer connection.Close()
+	connection.AddPeer(silentPeer)
+	connection.peers[silentPeer].rto = 5 * time.Millisecond
+
+	publication := protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/s1/temp"}
+	requireFullWindowSent := func(when string) {
+		t.Helper()
+		sendResult := make(chan error, 1)
+		go func() {
+			for range window {
+				if err := connection.Send(silentPeer, publication); err != nil {
+					sendResult <- err
+					return
+				}
+			}
+			sendResult <- nil
+		}()
+		select {
+		case err := <-sendResult:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s: a full window of %d datagrams did not fit", when, window)
+		}
+	}
+
+	requireFullWindowSent("first window")
+	time.Sleep(30 * time.Millisecond)
+	for seq := range uint32(window) {
+		connection.ack(silentPeer, seq)
+	}
+	requireFullWindowSent("after every datagram was retransmitted")
 }
 
 func TestDial(t *testing.T) {
@@ -354,107 +392,17 @@ func TestDynamicRTO_JacobsonKarn(t *testing.T) {
 	}
 }
 
-func TestCongestion_WindowGrowthAndShrink(t *testing.T) {
-	pc, _ := listen(t)
-	c := New(pc, Config{MaxRetries: 3})
-	defer c.Close()
-
-	peerAddr := netip.MustParseAddrPort("127.0.0.1:9998")
-	c.AddPeer(peerAddr)
-	p := c.peers[peerAddr]
-
-	// 1. Initial window
-	if p.cwnd != initialWindow {
-		t.Fatalf("initial cwnd = %d, want %d", p.cwnd, initialWindow)
-	}
-	if p.effectiveWindow() != initialWindow {
-		t.Fatalf("effectiveWindow = %d, want %d", p.effectiveWindow(), initialWindow)
-	}
-
-	// 2. Window growth: deliver a full window of ACKs
-	// Current cwnd = 2. Delivering 2 ACKs should expand cwnd to 3.
-	p.onAckSuccess(10 * time.Millisecond)
-	if p.cwnd != 2 {
-		t.Fatalf("cwnd after 1 ACK = %d, want 2 (needs full window)", p.cwnd)
-	}
-	grew := p.onAckSuccess(10 * time.Millisecond)
-	if !grew || p.cwnd != 3 {
-		t.Fatalf("cwnd after 2 ACKs = %d, grew=%v (want 3, true)", p.cwnd, grew)
-	}
-
-	// Now cwnd = 3. Deliver 3 ACKs to grow to 4.
-	p.onAckSuccess(10 * time.Millisecond)
-	p.onAckSuccess(10 * time.Millisecond)
-	p.onAckSuccess(10 * time.Millisecond)
-	if p.cwnd != 4 {
-		t.Fatalf("cwnd = %d, want 4", p.cwnd)
-	}
-
-	// Grow up to maxWindow (8)
-	for p.cwnd < maxWindow {
-		for range p.cwnd {
-			p.onAckSuccess(10 * time.Millisecond)
-		}
-	}
-	if p.cwnd != maxWindow {
-		t.Fatalf("cwnd = %d, want maxWindow (%d)", p.cwnd, maxWindow)
-	}
-
-	// Test ceiling: further ACKs cannot exceed maxWindow
-	for range 20 {
-		p.onAckSuccess(10 * time.Millisecond)
-	}
-	if p.cwnd != maxWindow {
-		t.Fatalf("cwnd exceeded maxWindow: %d > %d", p.cwnd, maxWindow)
-	}
-
-	// 4. Loss event (Fast Retransmit): cwnd shrinks to 70%
-	p.onLoss()
-	// floor(8 * 0.7) = 5
-	if p.cwnd != 5 {
-		t.Fatalf("cwnd after onLoss = %d, want 5", p.cwnd)
-	}
-	p.onLoss()
-	// floor(5 * 0.7) = 3
-	if p.cwnd != 3 {
-		t.Fatalf("cwnd after 2nd onLoss = %d, want 3", p.cwnd)
-	}
-	p.onLoss()
-	// floor(3 * 0.7) = 2
-	if p.cwnd != 2 {
-		t.Fatalf("cwnd after 3rd onLoss = %d, want 2", p.cwnd)
-	}
-	p.onLoss()
-	// floor(2 * 0.7) = 1 (minWindow)
-	if p.cwnd != 1 {
-		t.Fatalf("cwnd after 4th onLoss = %d, want 1", p.cwnd)
-	}
-	p.onLoss()
-	// floor(1 * 0.7) clamped to minWindow = 1
-	if p.cwnd != minWindow {
-		t.Fatalf("cwnd below minWindow: %d, want %d", p.cwnd, minWindow)
-	}
-
-	// 5. Timeout: collapses to minWindow
-	p.cwnd = 6
-	p.onTimeout()
-	if p.cwnd != minWindow {
-		t.Fatalf("cwnd after onTimeout = %d, want %d", p.cwnd, minWindow)
-	}
-}
-
 func TestFastRetransmit_EdgeCases(t *testing.T) {
 	senderSocket, _ := listen(t)
 	receiverSocket, receiverAddr := listen(t)
 	defer senderSocket.Close()
 	defer receiverSocket.Close()
 
-	// Use Config with MaxRetries; set p.cwnd = 4 and long RTO for explicit edge-case triggers
+	// Use Config with MaxRetries and a long RTO for explicit edge-case triggers
 	c := New(senderSocket, Config{MaxRetries: 3})
 	defer c.Close()
 	c.AddPeer(receiverAddr)
 	p := c.peers[receiverAddr]
-	p.cwnd = 4
 	p.rto = time.Hour
 
 	// Establish realistic RTT: 10ms

@@ -25,6 +25,9 @@ const (
 	defaultInitialRTO = 100 * time.Millisecond
 )
 
+// window is the fixed number of unacked datagrams per peer; it does not shrink on loss, since loss here is random rather than congestion.
+const window = 8
+
 // Conn wraps the one UDP socket of a process.
 type Conn struct {
 	pc  net.PacketConn
@@ -46,10 +49,6 @@ type peer struct {
 	rttvar       time.Duration
 	rto          time.Duration
 	hasRTTSample bool
-
-	// Dynamic Congestion Window (QUIC RFC 9002 style):
-	cwnd      int
-	delivered int
 }
 
 type pending struct {
@@ -106,7 +105,6 @@ func (connection *Conn) AddPeer(address netip.AddrPort) {
 			cond:    sync.NewCond(&connection.mu),
 			rto:     defaultInitialRTO,
 			rttvar:  defaultInitialRTO / 2,
-			cwnd:    initialWindow,
 		}
 	}
 }
@@ -134,7 +132,7 @@ func (connection *Conn) waitForSlot(to netip.AddrPort) (*peer, error) {
 		if destination == nil {
 			return nil, fmt.Errorf("transport: unknown peer %v", to)
 		}
-		if len(destination.pending) < destination.effectiveWindow() {
+		if len(destination.pending) < window {
 			return destination, nil
 		}
 		destination.cond.Wait()
@@ -149,7 +147,7 @@ func (connection *Conn) WaitForWindow(address netip.AddrPort) error {
 	return err
 }
 
-// Send sets publication.Seq to the next seq for to, blocks while to already has cwnd
+// Send sets publication.Seq to the next seq for to, blocks while to already has window
 // unacked datagrams, sends and returns. The datagram is resent with the same
 // seq every RTO until its ACK arrives, its peer is removed or MaxRetries
 // retransmissions time out; then it is dropped from pending (it no longer
@@ -234,7 +232,6 @@ func (connection *Conn) timeout(to netip.AddrPort, destination *peer, seq uint32
 		destination.cond.Signal()
 		return
 	}
-	destination.onTimeout()
 	waitingDatagram.lastSent = time.Now()
 	connection.pc.WriteTo(waitingDatagram.encoded, net.UDPAddrFromAddrPort(to)) // on error the next timeout retries
 	backoffMultiplier := time.Duration(1 << min(waitingDatagram.timeouts, 6))
@@ -279,10 +276,7 @@ func (connection *Conn) ack(from netip.AddrPort, seq uint32) {
 		acked.timer.Stop()
 		// Karn's Algorithm: do not compute RTT on retransmitted datagrams
 		if acked.timeouts == 0 {
-			sample := time.Since(acked.sentAt)
-			if sender.onAckSuccess(sample) {
-				sender.cond.Signal()
-			}
+			sender.updateRTT(time.Since(acked.sentAt))
 		}
 		delete(sender.pending, seq)
 		sender.cond.Signal()
