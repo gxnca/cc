@@ -32,35 +32,22 @@ role_kind() {
 	esac
 }
 
-# subscription_args SUB_CONF PUB_CONF: the --filter and --g2 options for check_logs.sh, one per line.
-# A topic is G2 when the flow is qos=2 and so is the strongest filter of the subscriber that matches it.
-subscription_args() {
-	awk '
-		function matches(filter, topic) {
-			if (filter ~ /\/\*$/) return index(topic, substr(filter, 1, length(filter) - 1)) == 1
-			return filter == topic
-		}
-		{
-			equals = index($0, "=")
-			if (equals == 0) next
-			key = substr($0, 1, equals - 1)
-			gsub(/[ \t]/, "", key)
-			value = substr($0, equals + 1)
-			sub(/#.*/, "", value)
-			words = split(value, word, " ")
-			qos = 0
-			for (i = 2; i <= words; i++) if (word[i] ~ /^qos=/) qos = substr(word[i], 5) + 0
-		}
-		FILENAME == ARGV[1] && key == "subscribe" { filterQoS[word[1]] = qos; print "--filter"; print word[1] }
-		FILENAME == ARGV[2] && key == "publish" { flowQoS[word[1]] = qos }
-		END {
-			for (topic in flowQoS) {
-				strongest = 0
-				for (filter in filterQoS) if (matches(filter, topic) && filterQoS[filter] > strongest) strongest = filterQoS[filter]
-				if (strongest == 2 && flowQoS[topic] == 2) { print "--g2"; print topic }
+# publisher_ms PUB_CONF: how long the publisher runs, in ms: start_after, then its slowest flow, then drain
+publisher_ms() {
+	awk -F= '
+		{ sub(/#.*/, ""); name = $1; gsub(/[ \t]/, "", name) }
+		name == "start_after" || name == "drain" { total += $2 }
+		name == "publish" {
+			count = rate = 0
+			words = split($2, word, " ")
+			for (i = 2; i <= words; i++) {
+				if (word[i] ~ /^count=/) count = substr(word[i], 7)
+				if (word[i] ~ /^rate=/) rate = substr(word[i], 6)
 			}
+			if (rate > 0 && count / rate > slowest) slowest = count / rate
 		}
-	' "$1" "$2"
+		END { printf "%d\n", (total + slowest) * 1000 }
+	' "$1"
 }
 
 run_one() {
@@ -77,8 +64,15 @@ run_one() {
 	rm -rf "$out"
 	mkdir -p "$out"
 	echo "=== $name: $description"
-	if tc qdisc show dev lo 2>/dev/null | grep -q netem; then
-		echo "    lo: $(tc qdisc show dev lo | grep netem)"
+	local netem
+	netem=$(tc qdisc show dev lo 2>/dev/null | grep netem)
+	if [ -n "$netem" ]; then
+		echo "    lo: $netem"
+		# With loss or delay, G1 duplicates and slower deliveries are normal, so these checks would fail
+		if [ -n "$no_duplicates" ] || [ -n "$max_delay_ms" ]; then
+			echo "SKIP $name   (needs no netem on lo)"
+			return 0
+		fi
 	fi
 
 	local subscribers=() file
@@ -86,6 +80,10 @@ run_one() {
 		subscribers+=("$(basename "$file" .conf)")
 	done
 	local roles=(broker1 pub1 "${subscribers[@]}")
+	if [ -n "$freeze_seconds" ] && [ ! -f "$scenario_dir/$freeze_subscriber.conf" ]; then
+		echo "FAIL $name   (freeze_subscriber=$freeze_subscriber has no config)"
+		return 1
+	fi
 
 	# The configs have CORE addresses, so we use copies pointing to 127.0.0.1 and logging to $out
 	local role
@@ -99,6 +97,9 @@ run_one() {
 		duration_ms[$role]=$(seconds_ms "$out/$role.conf" duration)
 		[ "${duration_ms[$role]}" -le "$longest_ms" ] || longest_ms=${duration_ms[$role]}
 	done
+	local pub_ms
+	pub_ms=$(publisher_ms "$out/pub1.conf")
+	[ "$pub_ms" -le "$longest_ms" ] || longest_ms=$pub_ms
 
 	# Like the test bench: no binary yet, everyone at the same time, from another folder
 	rm -rf "$repo/bin"
@@ -120,15 +121,16 @@ run_one() {
 				[ "$(now_ms)" -lt "$give_up" ] || exit 0
 				sleep 0.05
 			done
-			now_ms >"$out/freeze_start_ms"
-			kill -STOP "${pid[$freeze_subscriber]}"
+			frozen_at=$(now_ms)
+			kill -STOP "${pid[$freeze_subscriber]}" || exit 0
+			echo "$frozen_at" >"$out/freeze_start_ms"
 			sleep "$freeze_seconds"
 			kill -CONT "${pid[$freeze_subscriber]}"
 		) &
 		freezer=$!
 	fi
 
-	# Kill anything still running 60 s after the longest duration (stderr hidden to avoid a "Terminated" message)
+	# Kill anything still running 60 s after the longest role should have ended (stderr hidden to avoid a "Terminated" message)
 	(
 		sleep $((longest_ms / 1000 + 60))
 		kill -CONT "${pid[@]}"
@@ -179,7 +181,7 @@ run_one() {
 
 	local subscriber check_args check_status
 	for subscriber in "${subscribers[@]}"; do
-		mapfile -t check_args < <(subscription_args "$out/$subscriber.conf" "$out/pub1.conf")
+		check_args=()
 		[ -z "$no_duplicates" ] || check_args+=(--no-duplicates)
 		if [ -n "$freeze_seconds" ] && [ "$subscriber" = "$freeze_subscriber" ]; then
 			if [ -f "$out/freeze_start_ms" ] && [ $((freeze_seconds * 1000)) -gt "$evict_after_ms" ]; then
@@ -190,7 +192,7 @@ run_one() {
 			check_args+=(--max-delay "$max_delay_ms")
 		fi
 		echo "    -- $subscriber"
-		"$repo/test/check_logs.sh" "${check_args[@]}" "$out/pub1.log" "$out/$subscriber.log" >"$out/$subscriber.check.txt"
+		"$repo/test/check_logs.sh" "${check_args[@]}" "$out/pub1.conf" "$out/$subscriber.conf" "$out/pub1.log" "$out/$subscriber.log" >"$out/$subscriber.check.txt"
 		check_status=$?
 		sed 's/^/       /' "$out/$subscriber.check.txt"
 		[ "$check_status" -eq 0 ] || failures+=("log check failed for $subscriber")

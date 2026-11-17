@@ -30,8 +30,9 @@ The script deletes `bin/`, starts every role at the same time through `run.sh`
 from another folder, and waits for them to finish. Then it checks that the code
 was built only once, that everyone exited with 0, that the broker and the
 subscribers did not exit before their duration, and runs `check_logs.sh` for
-each subscriber. It reads each subscriber's filters from its config, so it
-knows what that subscriber should get and which topics are G2 for it.
+each subscriber. `check_logs.sh` reads the flows and the subscriber's filters
+from the configs, so it knows what that subscriber should get and which topics
+are G2 for it.
 Output goes to `/tmp/cc-tp2-test/<scenario>/`.
 
 To test with loss on your machine (needs sudo, and affects all local traffic
@@ -44,7 +45,8 @@ sudo tc qdisc del dev lo root
 ```
 
 `overlapping-filters` and `independence` expect no loss: with loss, G1
-duplicates and slower deliveries are normal.
+duplicates and slower deliveries are normal, so the script skips them while
+netem is on.
 
 ## Running in CORE
 
@@ -62,10 +64,11 @@ The subscriber addresses are in the first line of each config (sub1 on
 and `kill -CONT <pid>` on the subscriber from another shell. Packet loss is set
 on the L1 link, and captures are taken on L1 from r1.
 
-When it ends, check each subscriber's log, passing its filters and its G2 topics:
+When it ends, copy the logs to one machine and check each subscriber's log
+against the configs of pub1 and that subscriber:
 
 ```sh
-test/check_logs.sh --filter 'north/*' --g2 north/station7/humidity /tmp/tp2/pub1.log /tmp/tp2/sub2.log
+test/check_logs.sh test/scenarios/fan-out/pub1.conf test/scenarios/fan-out/sub2.conf pub1.log sub2.log
 ```
 
 For a subscriber that was evicted, also pass `--cutoff <ms>`: the time of the

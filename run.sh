@@ -51,7 +51,7 @@ if needs_build; then
 			if [ -n "$(find "$lock" -maxdepth 0 -mmin +"$stale_lock_minutes" -print 2>/dev/null)" ]; then
 				rmdir "$lock" 2>/dev/null || true
 			fi
-			sleep 1
+			sleep 0.1
 		done
 		trap 'rm -f "${tmp:-}"; rmdir "$lock" 2>/dev/null || true' EXIT
 		if needs_build; then
