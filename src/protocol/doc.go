@@ -28,12 +28,16 @@
 //
 // # EventCast
 //
-//	1 DATA  type(1) seq(4) msg_id(4) topic_len(1) topic payload
-//	2 ACK   type(1) seq(4)
+//	1 DATA    type(1) seq(4) msg_id(4) topic_len(1) topic payload
+//	2 ACK     type(1) seq(4)
+//	3 BUNDLE  type(1) seq(4) count(2), then count records of
+//	          qos(1) msg_id(4) topic_len(1) topic payload_len(2) payload
 //
-// The DATA payload is the rest of the datagram. DecodeEvent returns
-// ErrMalformed for a datagram shorter than its header, an unknown type, an ACK
-// that is not 5 bytes, or a topic past the end.
+// The DATA payload is the rest of the datagram. A BUNDLE has one seq and one
+// ACK for all its records; its type byte has no flags, each record carries its
+// own qos. DecodeEvent returns ErrMalformed for a datagram shorter than its
+// header, an unknown type, an ACK that is not 5 bytes, a topic or payload past
+// the end, a record with an invalid qos, or bytes left after the last record.
 package protocol
 
 // TODO(report): SubControl and EventCast field tables (name, bytes, meaning); justify the 2-byte length prefix

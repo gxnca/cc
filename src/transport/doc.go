@@ -4,14 +4,20 @@
 //
 // # Reliability
 //
-// Send gives each DATA the next seq of its peer and blocks while the peer has
-// Window datagrams waiting for an ACK. A datagram is resent with the same seq
-// every RTO until its ACK arrives; after MaxRetries retransmissions it is
-// dropped and no longer counts in Unacked. With UnlimitedRetries it is resent
-// until its peer is removed.
+// Send and SendBatch give each datagram the next seq of its peer and block
+// while the peer has 8 datagrams waiting for an ACK. SendBatch packs several
+// publications into one BUNDLE, sent, ACKed and retransmitted as one datagram.
+//
+// A datagram is resent with the same seq when its timer expires: first after
+// the peer's RTO (from measured RTTs), then doubling up to 1 s. It is also
+// resent early once a later datagram is ACKed and it has waited a bit longer
+// than the RTT. After MaxRetries retransmissions it is dropped and no longer
+// counts in Unacked. With UnlimitedRetries it is resent until its peer is
+// removed.
 //
 // Serve accepts datagrams only from peers added with AddPeer, drops malformed
-// ones, and ACKs every DATA, duplicates included, before passing it on.
+// ones, and ACKs every DATA and BUNDLE, duplicates included, before passing
+// on its publications.
 //
 // # Session
 //
