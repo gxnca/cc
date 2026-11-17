@@ -175,10 +175,7 @@ func Run(id, configPath string) error {
 
 // publishAndConfirm publishes every flow and waits for the confirmations; a failed event read loop outranks any other error, since it is the cause.
 func (flows *flowPublisher) publishAndConfirm(config common.Config, serveFailure <-chan error) error {
-	publishError := flows.publishAll(config.Publish)
-	if publishError == nil {
-		waitForConfirmation(flows.sender, flows.brokerData, config.Drain)
-	}
+	publishError := flows.publishAll(config.Publish, config.Drain)
 
 	select {
 	case err := <-serveFailure:
@@ -188,8 +185,9 @@ func (flows *flowPublisher) publishAndConfirm(config common.Config, serveFailure
 	}
 }
 
-// publishAll runs every flow at the same time and returns once all have finished.
-func (flows *flowPublisher) publishAll(configuredFlows []common.Flow) error {
+// publishAll runs every flow at the same time, then waits at most drain from the last publication for the queued ones to be sent and confirmed.
+// A silent broker keeps the dispatcher blocked on a full window, so it is not awaited past drain; closing the transport unblocks it.
+func (flows *flowPublisher) publishAll(configuredFlows []common.Flow, drain time.Duration) error {
 	outbox := newPublisherOutbox()
 	flows.outbox = outbox
 
@@ -209,7 +207,13 @@ func (flows *flowPublisher) publishAll(configuredFlows []common.Flow) error {
 	running.Wait()
 
 	outbox.Close()
-	dispatchErr := <-dispatcherDone
+	drainDeadline := time.Now().Add(drain)
+
+	var dispatchErr error
+	select {
+	case dispatchErr = <-dispatcherDone:
+	case <-time.After(drain):
+	}
 
 	var allErrors []error
 	for _, err := range flowErrors {
@@ -220,7 +224,12 @@ func (flows *flowPublisher) publishAll(configuredFlows []common.Flow) error {
 	if len(allErrors) == 0 && dispatchErr != nil {
 		allErrors = append(allErrors, dispatchErr)
 	}
-	return errors.Join(allErrors...)
+	if len(allErrors) > 0 {
+		return errors.Join(allErrors...)
+	}
+
+	waitForConfirmation(flows.sender, flows.brokerData, time.Until(drainDeadline))
+	return nil
 }
 
 // runDispatcher drains publications from outbox in opportunistic batches and sends them via transport.

@@ -60,6 +60,9 @@ func (sender *fakeSender) SendBatch(peer netip.AddrPort, batch []protocol.Data) 
 func (sender *fakeSender) Unacked(peer netip.AddrPort) (int, time.Time) {
 	sender.mutex.Lock()
 	defer sender.mutex.Unlock()
+	if len(sender.pendingCounts) == 0 {
+		return 0, time.Time{}
+	}
 	pending := sender.pendingCounts[0]
 	if len(sender.pendingCounts) > 1 {
 		sender.pendingCounts = sender.pendingCounts[1:]
@@ -95,7 +98,7 @@ func loggedPublications(t *testing.T, path string) []string {
 
 func TestPublishAndConfirmReportsReadLoopFailure(t *testing.T) {
 	readFailure := errors.New("read failed")
-	config := common.Config{Drain: 5 * time.Millisecond}
+	config := common.Config{Drain: 200 * time.Millisecond}
 
 	testCases := []struct {
 		name         string
@@ -131,6 +134,33 @@ func TestPublishAndConfirmReportsReadLoopFailure(t *testing.T) {
 	}
 }
 
+func TestPublishAndConfirmStopsAtDrainWhenBrokerIsSilent(t *testing.T) {
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	sender := &fakeSender{holdSend: hold, pendingCounts: []int{1}}
+	flows, _ := newTestPublisher(t, sender)
+	config := common.Config{
+		Drain:   100 * time.Millisecond,
+		Publish: []common.Flow{{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 5, Rate: 1000}},
+	}
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- flows.publishAndConfirm(config, make(chan error)) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed < config.Drain {
+			t.Fatalf("returned after %v, before drain", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("publisher still waiting 2 s after a 100 ms drain, with the broker silent")
+	}
+}
+
 func TestPublishAllSendsAndLogsEveryMessageOnce(t *testing.T) {
 	sender := &fakeSender{}
 	flows, path := newTestPublisher(t, sender)
@@ -139,7 +169,7 @@ func TestPublishAllSendsAndLogsEveryMessageOnce(t *testing.T) {
 	err := flows.publishAll([]common.Flow{
 		{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 30, Rate: 2000},
 		{Topic: "north/station7/humidity", QoS: protocol.G2, Count: 20, Rate: 2000},
-	})
+	}, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +222,7 @@ func TestPublishAllKeepsRateAndRunsFlowsInParallel(t *testing.T) {
 	err := flows.publishAll([]common.Flow{
 		{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 6, Rate: 50},
 		{Topic: "north/station7/humidity", QoS: protocol.G1, Count: 6, Rate: 50},
-	})
+	}, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +242,7 @@ func TestPublishFlowStopsAtSendFailure(t *testing.T) {
 
 	err := flows.publishAll([]common.Flow{
 		{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 1000, Rate: 2000},
-	})
+	}, time.Second)
 	if err == nil {
 		t.Fatal("expected the send error")
 	}
@@ -269,7 +299,7 @@ func TestPublisher_BundlesOpportunistically(t *testing.T) {
 			{Topic: "flow/1", QoS: protocol.G1, Count: 1, Rate: 1000},
 			{Topic: "flow/2", QoS: protocol.G1, Count: 1, Rate: 1000},
 			{Topic: "flow/3", QoS: protocol.G1, Count: 1, Rate: 1000},
-		})
+		}, time.Second)
 	}()
 
 	// Wait briefly for flows to enqueue their publications while held
