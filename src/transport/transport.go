@@ -40,7 +40,6 @@ type peer struct {
 
 	srtt         time.Duration
 	rttvar       time.Duration
-	latestRTT    time.Duration
 	rto          time.Duration
 	hasRTTSample bool
 }

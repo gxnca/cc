@@ -20,7 +20,6 @@ const (
 
 // updateRTT folds an RTT sample into srtt, rttvar and rto (Jacobson/Karels, as in TCP).
 func (destination *peer) updateRTT(sample time.Duration) {
-	destination.latestRTT = sample
 	if !destination.hasRTTSample {
 		destination.srtt = sample
 		destination.rttvar = sample / 2
@@ -36,9 +35,10 @@ func (destination *peer) updateRTT(sample time.Duration) {
 	destination.rto = min(max(destination.srtt+4*destination.rttvar, minRTO), maxRTO)
 }
 
-// lossDelay returns how long after its last send a datagram older than an ACKed one counts as lost.
+// lossDelay returns how long after its last send a datagram older than an ACKed one counts as lost: the RTO estimate without the
+// minRTO floor and backoff, so a datagram only delayed by jitter (and passed by a later one) is not taken for lost.
 func (destination *peer) lossDelay() time.Duration {
-	return max(max(destination.srtt, destination.latestRTT)*9/8, lossGranularity)
+	return max(destination.srtt+4*destination.rttvar, lossGranularity)
 }
 
 // checkFastRetransmit resends, without waiting for their timers, the datagrams sent before ackedSeq whose lossDelay has passed.

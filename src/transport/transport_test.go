@@ -399,6 +399,17 @@ func TestTimeoutDoublesIntervalUpToMaxRTO(t *testing.T) {
 	}
 }
 
+// TestLossDelayCoversJitter feeds RTTs of 12 and 28 ms (a 20 ms link with jitter): a datagram as slow as the slowest of them must not count as lost.
+func TestLossDelayCoversJitter(t *testing.T) {
+	destination := &peer{}
+	for sample := range 21 { // ends on a 12 ms sample
+		destination.updateRTT(time.Duration(12+16*(sample%2)) * time.Millisecond)
+	}
+	if lossDelay := destination.lossDelay(); lossDelay < 28*time.Millisecond {
+		t.Fatalf("lossDelay = %v, below the 28 ms RTTs already seen", lossDelay)
+	}
+}
+
 func TestFastRetransmit(t *testing.T) {
 	senderSocket, _ := listen(t)
 	receiverSocket, receiverAddress := listen(t)
