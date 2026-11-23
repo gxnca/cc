@@ -102,7 +102,7 @@ func TestSubscriberSession_FillBundleStopsAtMaxBundleLength(t *testing.T) {
 	defer peerEnd.Close()
 	subscriber := NewSubscriberSession("sub1", sessionEnd, netip.MustParseAddrPort("127.0.0.1:9001"))
 
-	// 7 + 2*609 = 1225 bytes fit in MaxBundleLength, a third 609-byte record does not
+	// 8 + 2 (topic table) + 2*608 = 1226 bytes fit in MaxBundleLength, a third 608-byte record does not
 	payload := make([]byte, 600)
 	for msgID := uint32(1); msgID <= 4; msgID++ {
 		subscriber.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: msgID, Topic: "t", Payload: payload})

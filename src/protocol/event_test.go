@@ -26,9 +26,21 @@ var eventCases = []struct {
 		{QoS: G1, Seq: 4, MsgID: 8, Topic: "a/b/c", Payload: []byte("1")},
 		{QoS: G2, Seq: 4, MsgID: 9, Topic: "x/y/z", Payload: []byte{}},
 	}}, slices.Concat(
-		[]byte{0x30, 0, 0, 0, 4, 0, 2},
-		[]byte{1, 0, 0, 0, 8, 5}, []byte("a/b/c"), []byte{0, 1}, []byte("1"),
-		[]byte{2, 0, 0, 0, 9, 5}, []byte("x/y/z"), []byte{0, 0},
+		[]byte{0x30, 0, 0, 0, 4, 0, 2, 2},
+		[]byte{5}, []byte("a/b/c"), []byte{5}, []byte("x/y/z"),
+		[]byte{1, 0, 0, 0, 8, 0, 0, 1}, []byte("1"),
+		[]byte{2, 0, 0, 0, 9, 1, 0, 0},
+	)},
+	{"BUNDLE topic reused after another", Bundle{Seq: 5, Items: []Data{
+		{QoS: G1, Seq: 5, MsgID: 1, Topic: "a/b/c", Payload: []byte("1")},
+		{QoS: G2, Seq: 5, MsgID: 2, Topic: "x/y/z", Payload: []byte("2")},
+		{QoS: G1, Seq: 5, MsgID: 3, Topic: "a/b/c", Payload: []byte("3")},
+	}}, slices.Concat(
+		[]byte{0x30, 0, 0, 0, 5, 0, 3, 2},
+		[]byte{5}, []byte("a/b/c"), []byte{5}, []byte("x/y/z"),
+		[]byte{1, 0, 0, 0, 1, 0, 0, 1}, []byte("1"),
+		[]byte{2, 0, 0, 0, 2, 1, 0, 1}, []byte("2"),
+		[]byte{1, 0, 0, 0, 3, 0, 0, 1}, []byte("3"),
 	)},
 }
 
@@ -120,7 +132,9 @@ func TestEventDecodeMalformed(t *testing.T) {
 		"highest type 15":           {0xF0, 0, 0, 0, 3},
 		"topic_len past the end":    withByte(9, 28),
 		"topic_len claims 255":      {0x10, 0, 0, 0, 1, 0, 0, 0, 1, 0xFF},
-		"BUNDLE record qos 0":       {0x30, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0},
+		"BUNDLE record qos 0":       {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 0, 0, 0, 0, 1, 0, 0, 0},
+		"BUNDLE topic index 1 of 1": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 1, 0, 0},
+		"BUNDLE record, no table":   {0x30, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0},
 	}
 	for _, testCase := range eventCases {
 		shortestValid := len(testCase.encoded)
@@ -189,14 +203,50 @@ func TestDataEncodeLimits(t *testing.T) {
 }
 
 func TestBundleEncodeLimits(t *testing.T) {
+	var distinctTopics []Data
+	for index := range 256 {
+		distinctTopics = append(distinctTopics, Data{QoS: G1, Topic: fmt.Sprintf("t/%d", index)})
+	}
+	if _, err := (Bundle{Items: distinctTopics[:255]}).Encode(); err != nil {
+		t.Errorf("255 distinct topics: unexpected error %v", err)
+	}
+
 	invalidBundles := map[string]Bundle{
 		"record qos left at zero": {Items: []Data{{Topic: "a/b/c"}}},
 		"256-byte topic":          {Items: []Data{{QoS: G1, Topic: strings.Repeat("a", 256)}}},
+		"256 distinct topics":     {Items: distinctTopics},
 	}
 	for name, bundle := range invalidBundles {
 		t.Run(name, func(t *testing.T) {
 			if encoded, err := bundle.Encode(); err == nil {
 				t.Errorf("Encode = %d bytes, want an error", len(encoded))
+			}
+		})
+	}
+}
+
+// TestBundleFitMatchesEncode checks that what BundleFit lets in encodes within MaxBundleLength and one more record would not, with topics written once.
+func TestBundleFitMatchesEncode(t *testing.T) {
+	queues := map[string][]string{
+		"one topic":          {"north/station7/temperature"},
+		"interleaved topics": {"north/station7/temperature", "north/station7/temperature", "north/station7/humidity"},
+	}
+	for name, topicCycle := range queues {
+		t.Run(name, func(t *testing.T) {
+			var queue []Data
+			for msgID := uint32(100); msgID < 300; msgID++ {
+				topic := topicCycle[int(msgID)%len(topicCycle)]
+				queue = append(queue, Data{QoS: G1, MsgID: msgID, Topic: topic, Payload: fmt.Appendf(nil, "reading=%d", msgID)})
+			}
+
+			fitting := 1 + BundleFit(queue[0], queue[1:])
+			encoded, err := Bundle{Items: queue[:fitting]}.Encode()
+			if err != nil || len(encoded) > MaxBundleLength {
+				t.Fatalf("%d fitting records encode to (%d bytes, %v), want at most %d", fitting, len(encoded), err, MaxBundleLength)
+			}
+			oneMore, _ := Bundle{Items: queue[:fitting+1]}.Encode()
+			if len(oneMore) <= MaxBundleLength {
+				t.Errorf("%d records still fit in %d bytes, BundleFit stopped at %d", fitting+1, len(oneMore), fitting)
 			}
 		})
 	}
