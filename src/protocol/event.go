@@ -232,6 +232,11 @@ func decodeBundle(datagram []byte) (Event, error) {
 		offset = topicEnd
 	}
 
+	// count comes from the datagram: check it against the bytes left before sizing a slice by it
+	if maxRecords := (len(datagram) - offset) / bundleRecordHeaderLength; count > maxRecords {
+		return nil, malformed("BUNDLE claims %d records, its %d bytes after the topic table hold at most %d", count, len(datagram)-offset, maxRecords)
+	}
+
 	items := make([]Data, 0, count)
 	for record := range count {
 		if offset+bundleRecordHeaderLength > len(datagram) {

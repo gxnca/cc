@@ -39,7 +39,8 @@
 // own qos. Each topic is written once, numbered from 0 in order of first use,
 // and a record's topic_index picks one. DecodeEvent returns ErrMalformed for a
 // datagram shorter than its header, an unknown type, an ACK that is not 5
-// bytes, a topic or payload past the end, a record with an invalid qos or a
+// bytes, a topic or payload past the end, a BUNDLE count larger than its bytes
+// can hold (8 per record at least), a record with an invalid qos or a
 // topic_index outside the table, or bytes left after the last record.
 package protocol
 

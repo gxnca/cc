@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -135,6 +136,8 @@ func TestEventDecodeMalformed(t *testing.T) {
 		"BUNDLE record qos 0":       {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 0, 0, 0, 0, 1, 0, 0, 0},
 		"BUNDLE topic index 1 of 1": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 1, 0, 0},
 		"BUNDLE record, no table":   {0x30, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0},
+		"BUNDLE count 65535, empty": {0x30, 0, 0, 0, 1, 0xFF, 0xFF, 0},
+		"BUNDLE count 2, 14 bytes":  {0x30, 0, 0, 0, 1, 0, 2, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 	}
 	for _, testCase := range eventCases {
 		shortestValid := len(testCase.encoded)
@@ -155,6 +158,21 @@ func TestEventDecodeMalformed(t *testing.T) {
 				t.Errorf("DecodeEvent(% x) = (%#v, %v), want ErrMalformed", datagram, event, err)
 			}
 		})
+	}
+}
+
+// TestDecodeBundleChecksCountBeforeAllocating: an 8-byte BUNDLE claiming 65535 records must fail without allocating room for them (~3.7 MB).
+func TestDecodeBundleChecksCountBeforeAllocating(t *testing.T) {
+	datagram := []byte{0x30, 0, 0, 0, 1, 0xFF, 0xFF, 0}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := DecodeEvent(datagram)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrMalformed) {
+		t.Fatalf("DecodeEvent = %v, want ErrMalformed", err)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 64*1024 {
+		t.Errorf("decoding an 8-byte datagram allocated %d bytes", allocated)
 	}
 }
 
