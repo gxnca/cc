@@ -25,10 +25,13 @@ type EventTransport interface {
 
 // Broker holds the sessions, the subscription trie and the sockets of the broker role.
 type Broker struct {
+	id          string
 	cfg         common.Config
 	trie        *Trie
 	subscribers map[string]*SubscriberSession
 	publishers  map[string]*PublisherSession
+	peers       map[string]*PeerSession
+	subCounts   map[string]int
 	mu          sync.RWMutex
 	transport   EventTransport
 	tcpListener net.Listener
@@ -42,6 +45,8 @@ func NewBroker(cfg common.Config) *Broker {
 		trie:        NewTrie(),
 		subscribers: make(map[string]*SubscriberSession),
 		publishers:  make(map[string]*PublisherSession),
+		peers:       make(map[string]*PeerSession),
+		subCounts:   make(map[string]int),
 		done:        make(chan struct{}),
 	}
 }
@@ -56,6 +61,7 @@ func Run(id, configPath string) error {
 	}
 
 	broker := NewBroker(cfg)
+	broker.id = id
 
 	udpAddr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.DataPort)
 	udpConn, err := net.ListenPacket("udp", udpAddr)
@@ -85,6 +91,7 @@ func Run(id, configPath string) error {
 
 	go broker.AcceptTCP()
 	go broker.EvictionLoop()
+	go broker.ConnectPeers()
 
 	fmt.Fprintf(os.Stderr, "broker %s started (control: %s, data: %s)\n", id, tcpAddr, udpAddr)
 
@@ -125,6 +132,9 @@ func (broker *Broker) Close() {
 			_ = publisher.tcpConn.Close()
 		}
 	}
+	for _, peer := range broker.peers {
+		_ = peer.Close()
+	}
 	broker.mu.Unlock()
 
 	if broker.transport != nil {
@@ -132,26 +142,36 @@ func (broker *Broker) Close() {
 	}
 }
 
-// Deliver is the transport.Serve callback: it ignores DATA not sent by a publisher, queues one copy per matching subscriber, with its effective qos, and never blocks.
+// Deliver is the transport.Serve callback: it ignores DATA not sent by a publisher or peer,
+// queues one copy per matching subscriber/peer (with split-horizon), and never blocks.
 func (broker *Broker) Deliver(from netip.AddrPort, publication protocol.Data) {
-	if !broker.isPublisher(from) {
+	if !broker.isAllowedSource(from) {
 		return
 	}
 
 	for subscriber, effectiveQoS := range broker.trie.Match(publication.Topic, publication.QoS) {
+		// Split-Horizon: do not return a publication to the peer that sent it
+		if subscriber.dataAddr == from {
+			continue
+		}
 		delivery := publication
 		delivery.QoS = effectiveQoS
 		subscriber.Enqueue(delivery)
 	}
 }
 
-// isPublisher reports whether address belongs to a publisher session.
-func (broker *Broker) isPublisher(address netip.AddrPort) bool {
+// isAllowedSource reports whether address belongs to a publisher or peer session.
+func (broker *Broker) isAllowedSource(address netip.AddrPort) bool {
 	broker.mu.RLock()
 	defer broker.mu.RUnlock()
 
 	for _, publisher := range broker.publishers {
 		if publisher.dataAddr == address {
+			return true
+		}
+	}
+	for _, peer := range broker.peers {
+		if peer.dataAddr == address {
 			return true
 		}
 	}
@@ -201,12 +221,16 @@ func (broker *Broker) EvictionLoop() {
 	}
 }
 
-// CheckEvictions closes the session of every subscriber silent for evict_after while datagrams wait for its ACK.
+// CheckEvictions closes the session of every subscriber or peer silent for evict_after while datagrams wait for its ACK.
 func (broker *Broker) CheckEvictions() {
 	broker.mu.RLock()
 	subscribers := make([]*SubscriberSession, 0, len(broker.subscribers))
 	for _, subscriber := range broker.subscribers {
 		subscribers = append(subscribers, subscriber)
+	}
+	peers := make([]*PeerSession, 0, len(broker.peers))
+	for _, peer := range broker.peers {
+		peers = append(peers, peer)
 	}
 	broker.mu.RUnlock()
 
@@ -217,4 +241,114 @@ func (broker *Broker) CheckEvictions() {
 			_ = subscriber.Close()
 		}
 	}
+	for _, peer := range peers {
+		waiting, silentSince := broker.transport.Unacked(peer.dataAddr)
+		if waiting > 0 && now.Sub(silentSince) >= broker.cfg.EvictAfter {
+			_ = peer.Close()
+		}
+	}
 }
+
+// BroadcastToPeers sends a SubControl message (e.g. SUBSCRIBE, UNSUBSCRIBE) to all connected peers except exceptAddr.
+func (broker *Broker) BroadcastToPeers(msg protocol.Control, exceptAddr netip.AddrPort) {
+	broker.mu.RLock()
+	peers := make([]*PeerSession, 0, len(broker.peers))
+	for _, peer := range broker.peers {
+		if peer.dataAddr != exceptAddr {
+			peers = append(peers, peer)
+		}
+	}
+	broker.mu.RUnlock()
+
+	for _, peer := range peers {
+		_ = peer.SendControl(msg)
+	}
+}
+
+// SyncSubscriptionsToPeer sends all currently active subscriptions (local and from other peers) to a newly connected peer.
+func (broker *Broker) SyncSubscriptionsToPeer(peer *PeerSession) {
+	broker.mu.RLock()
+	active := make(map[string]protocol.QoS)
+
+	// 1. Local subscriptions (from subCounts and local subscribers)
+	for filter, count := range broker.subCounts {
+		if count > 0 {
+			active[filter] = protocol.G2
+		}
+	}
+	for _, sub := range broker.subscribers {
+		for _, f := range sub.Filters() {
+			active[f] = protocol.G2
+		}
+	}
+
+	// 2. Other peers (Split-Horizon: exclude subscriptions learned from this peer itself!)
+	for _, otherPeer := range broker.peers {
+		if otherPeer.dataAddr != peer.dataAddr {
+			for _, f := range otherPeer.subSession.Filters() {
+				active[f] = protocol.G2
+			}
+		}
+	}
+	broker.mu.RUnlock()
+
+	for filter, qos := range active {
+		_ = peer.SendControl(protocol.Subscribe{
+			Filter: filter,
+			QoS:    qos,
+		})
+	}
+}
+
+// AddLocalSubscription adds a subscription from a local subscriber and propagates to peers on the first subscriber.
+func (broker *Broker) AddLocalSubscription(subscriber *SubscriberSession, filter string, qos protocol.QoS) {
+	broker.trie.AddSubscription(subscriber, filter, qos)
+
+	broker.mu.Lock()
+	broker.subCounts[filter]++
+	isFirst := broker.subCounts[filter] == 1
+	broker.mu.Unlock()
+
+	if isFirst {
+		broker.BroadcastToPeers(protocol.Subscribe{Filter: filter, QoS: qos}, netip.AddrPort{})
+	}
+}
+
+// decrementFilter decreases the active subscriber count for filter and broadcasts UNSUBSCRIBE when it reaches 0.
+func (broker *Broker) decrementFilter(filter string) {
+	broker.mu.Lock()
+	if broker.subCounts[filter] > 0 {
+		broker.subCounts[filter]--
+	}
+	isLast := broker.subCounts[filter] == 0
+	broker.mu.Unlock()
+
+	if isLast {
+		broker.BroadcastToPeers(protocol.Unsubscribe{Filter: filter}, netip.AddrPort{})
+	}
+}
+
+// RemoveLocalSubscription removes a subscription from a local subscriber and propagates UNSUBSCRIBE when the last subscriber leaves.
+func (broker *Broker) RemoveLocalSubscription(subscriber *SubscriberSession, filter string) {
+	broker.trie.RemoveSubscription(subscriber, filter)
+	broker.decrementFilter(filter)
+}
+
+// RemoveLocalSubscriber removes all filters of a local subscriber on session end and notifies peers if filters became empty.
+func (broker *Broker) RemoveLocalSubscriber(subscriber *SubscriberSession) {
+	nodes := subscriber.DrainNodes()
+	if len(nodes) == 0 {
+		return
+	}
+
+	broker.trie.mu.Lock()
+	for _, node := range nodes {
+		delete(node.subs, subscriber)
+	}
+	broker.trie.mu.Unlock()
+
+	for filter := range nodes {
+		broker.decrementFilter(filter)
+	}
+}
+

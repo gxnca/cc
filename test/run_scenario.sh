@@ -11,7 +11,10 @@ set -uo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 scenarios_dir="$repo/test/scenarios"
 out_root="${CC_TEST_OUT:-/tmp/cc-tp2-test}"
-all_scenarios=(first-publication burst loss short-freeze long-freeze fan-out overlapping-filters independence g2-loss)
+all_scenarios=(
+	first-publication burst loss short-freeze long-freeze fan-out overlapping-filters independence g2-loss
+	multi-broker-line multi-broker-burst multi-broker-freeze multi-broker-late-join
+)
 
 now_ms() { date +%s%3N; }
 
@@ -52,6 +55,12 @@ subscription_args() {
 			for (i = 2; i <= words; i++) if (word[i] ~ /^qos=/) qos = substr(word[i], 5) + 0
 		}
 		FILENAME == ARGV[1] && key == "subscribe" { filterQoS[word[1]] = qos; print "--filter"; print word[1] }
+		FILENAME == ARGV[1] && key == "at" && word[2] ~ /^subscribe=/ {
+			sub(/^subscribe=/, "", word[2])
+			filterQoS[word[2]] = qos
+			print "--filter"
+			print word[2]
+		}
 		FILENAME == ARGV[2] && key == "publish" { flowQoS[word[1]] = qos }
 		END {
 			for (topic in flowQoS) {
@@ -81,21 +90,27 @@ run_one() {
 		echo "    lo: $(tc qdisc show dev lo | grep netem)"
 	fi
 
-	local subscribers=() file
-	for file in "$scenario_dir"/sub*.conf; do
-		subscribers+=("$(basename "$file" .conf)")
+	local brokers=() publishers=() subscribers=() file
+	for file in "$scenario_dir"/broker*.conf; do
+		[ -f "$file" ] && brokers+=("$(basename "$file" .conf)")
 	done
-	local roles=(broker1 pub1 "${subscribers[@]}")
+	for file in "$scenario_dir"/pub*.conf; do
+		[ -f "$file" ] && publishers+=("$(basename "$file" .conf)")
+	done
+	for file in "$scenario_dir"/sub*.conf; do
+		[ -f "$file" ] && subscribers+=("$(basename "$file" .conf)")
+	done
+	local roles=("${brokers[@]}" "${publishers[@]}" "${subscribers[@]}")
 
 	# The configs have CORE addresses, so we use copies pointing to 127.0.0.1 and logging to $out
 	local role
 	for role in "${roles[@]}"; do
-		sed -e 's/10\.0\.3\.20/127.0.0.1/g' -e "s|/tmp/tp2/|$out/|" "$scenario_dir/$role.conf" >"$out/$role.conf"
+		sed -E -e 's/10\.[0-9]+\.[0-9]+\.[0-9]+/127.0.0.1/g' -e "s|/tmp/tp2/|$out/|" "$scenario_dir/$role.conf" >"$out/$role.conf"
 	done
 	local evict_after_ms longest_ms=0
 	local -A duration_ms
-	evict_after_ms=$(seconds_ms "$out/broker1.conf" evict_after)
-	for role in broker1 "${subscribers[@]}"; do
+	evict_after_ms=$(seconds_ms "$out/${brokers[0]}.conf" evict_after)
+	for role in "${brokers[@]}" "${subscribers[@]}"; do
 		duration_ms[$role]=$(seconds_ms "$out/$role.conf" duration)
 		[ "${duration_ms[$role]}" -le "$longest_ms" ] || longest_ms=${duration_ms[$role]}
 	done

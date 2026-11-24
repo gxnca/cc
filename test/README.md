@@ -19,6 +19,13 @@ Phase 3:
 - `independence`: sub1 is stopped and evicted while sub2 and sub3 keep getting everything within 500 ms
 - `g2-loss`: G1 and G2 together, meant to run with packet loss; G2 logs can't have duplicates
 
+Phase 4 (Multi-broker federation):
+
+- `multi-broker-line`: three brokers in a line (`broker1 <-> broker2 <-> broker3`); pub1 on broker1 delivers to sub1 on broker3 (2 hops away), sub2 on broker2 (1 hop away), and filters out unwanted topics for sub3
+- `multi-broker-burst`: 1500 messages at high rate through the 3-broker chain, testing throughput and queue bundling
+- `multi-broker-freeze`: sub1 on broker3 is frozen for 3 s; recovers without eviction and receives everything while sub2 on broker2 keeps receiving uninterrupted
+- `multi-broker-late-join`: dynamic subscription added during execution (`at`) on broker3 propagates upstream across the 3 brokers before publications begin
+
 ## Running locally
 
 ```sh

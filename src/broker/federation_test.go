@@ -1,0 +1,541 @@
+package broker
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+
+	"cc/common"
+	"cc/protocol"
+	"cc/transport"
+)
+
+// helper to create a running broker on dynamic ports for integration testing.
+func startTestBroker(t *testing.T, id string, peers []string, existingListener ...net.Listener) (*Broker, string, *transport.Conn) {
+	t.Helper()
+
+	var tcpListener net.Listener
+	var err error
+	if len(existingListener) > 0 && existingListener[0] != nil {
+		tcpListener = existingListener[0]
+	} else {
+		tcpListener, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("failed to listen tcp: %v", err)
+		}
+	}
+	tcpPort := tcpListener.Addr().(*net.TCPAddr).Port
+
+	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		tcpListener.Close()
+		t.Fatalf("failed to listen udp: %v", err)
+	}
+	udpPort := udpConn.LocalAddr().(*net.UDPAddr).Port
+
+	cfg := common.Config{
+		Bind:        "127.0.0.1",
+		ControlPort: tcpPort,
+		DataPort:    udpPort,
+		Duration:    10 * time.Second,
+		EvictAfter:  2 * time.Second,
+		Peers:       peers,
+	}
+
+	b := NewBroker(cfg)
+	b.id = id
+	trans := transport.New(udpConn, transport.Config{MaxRetries: transport.UnlimitedRetries})
+	b.transport = trans
+	b.tcpListener = tcpListener
+
+	go func() {
+		_ = trans.Serve(b.Deliver)
+	}()
+	go b.AcceptTCP()
+	go b.EvictionLoop()
+	go b.ConnectPeers()
+
+	tcpAddr := fmt.Sprintf("127.0.0.1:%d", tcpPort)
+	return b, tcpAddr, trans
+}
+
+// TestFederation_ThreeBrokersLine_MultiHopDelivery tests that a publication on broker 1
+// hops across broker 2 and reaches a subscriber on broker 3 end-to-end.
+func TestFederation_ThreeBrokersLine_MultiHopDelivery(t *testing.T) {
+	// Start 3 brokers: b1 connects to b2, b3 connects to b2
+	b2, b2Addr, _ := startTestBroker(t, "b2", nil)
+	defer b2.Close()
+
+	b1, _, b1Trans := startTestBroker(t, "b1", []string{b2Addr})
+	defer b1.Close()
+
+	b3, b3Addr, _ := startTestBroker(t, "b3", []string{b2Addr})
+	defer b3.Close()
+
+	// Wait for peer connections to establish
+	waitForPeers(t, b2, 2, 2*time.Second)
+
+	// 2. Connect sub3 to broker 3
+	subSocket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subTrans := transport.New(subSocket, transport.Config{})
+	defer subTrans.Close()
+
+	var receivedMu sync.Mutex
+	var received []protocol.Data
+	receivedCond := sync.NewCond(&receivedMu)
+
+	go func() {
+		_ = subTrans.Serve(func(_ netip.AddrPort, pub protocol.Data) {
+			receivedMu.Lock()
+			received = append(received, pub)
+			receivedCond.Broadcast()
+			receivedMu.Unlock()
+		})
+	}()
+
+	subCtrl, _, err := transport.Dial(b3Addr, protocol.RoleSubscriber, "sub3", subTrans)
+	if err != nil {
+		t.Fatalf("sub3 dial failed: %v", err)
+	}
+	defer subCtrl.Close()
+
+	// sub3 subscribes to sensors/temp/*
+	err = protocol.WriteFrame(subCtrl, protocol.Subscribe{
+		Filter: "sensors/temp/*",
+		QoS:    protocol.G2,
+	})
+	if err != nil {
+		t.Fatalf("sub3 subscribe failed: %v", err)
+	}
+
+	// Allow propagation across b3 -> b2 -> b1
+	time.Sleep(100 * time.Millisecond)
+
+	// 3. Connect pub1 to broker 1 and publish
+	pubSocket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubTrans := transport.New(pubSocket, transport.Config{MaxRetries: transport.UnlimitedRetries})
+	defer pubTrans.Close()
+	go func() { _ = pubTrans.Serve(func(netip.AddrPort, protocol.Data) {}) }()
+
+	pubCtrl, pubBrokerData, err := transport.Dial(fmt.Sprintf("127.0.0.1:%d", b1.cfg.ControlPort), protocol.RolePublisher, "pub1", pubTrans)
+	if err != nil {
+		t.Fatalf("pub1 dial failed: %v", err)
+	}
+	defer pubCtrl.Close()
+
+	// Send 5 publications
+	for i := 1; i <= 5; i++ {
+		pub := protocol.Data{
+			QoS:     protocol.G2,
+			MsgID:   uint32(i),
+			Topic:   "sensors/temp/room1",
+			Payload: []byte(fmt.Sprintf("temp=%d", i+20)),
+		}
+		if err := pubTrans.Send(pubBrokerData, pub); err != nil {
+			t.Fatalf("pub1 send failed: %v", err)
+		}
+	}
+
+	// 4. Verify sub3 receives all 5 publications across the 3 brokers
+	receivedMu.Lock()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(received) < 5 && time.Now().Before(deadline) {
+		receivedCond.Wait()
+	}
+	count := len(received)
+	receivedMu.Unlock()
+
+	if count != 5 {
+		t.Fatalf("expected sub3 to receive 5 publications across 3 brokers, got %d", count)
+	}
+	for i, d := range received {
+		if d.MsgID != uint32(i+1) {
+			t.Errorf("received[%d].MsgID = %d, want %d", i, d.MsgID, i+1)
+		}
+		if d.Topic != "sensors/temp/room1" {
+			t.Errorf("received[%d].Topic = %q, want sensors/temp/room1", i, d.Topic)
+		}
+	}
+	_ = b1Trans
+}
+
+// TestFederation_UnsubscribeStopsUpstreamTraffic verifies that an unsubscribe on broker 3
+// propagates back to broker 1, preventing further publications from being sent.
+func TestFederation_UnsubscribeStopsUpstreamTraffic(t *testing.T) {
+	b2, b2Addr, _ := startTestBroker(t, "b2", nil)
+	defer b2.Close()
+
+	b1, _, b1Trans := startTestBroker(t, "b1", []string{b2Addr})
+	defer b1.Close()
+
+	b3, b3Addr, _ := startTestBroker(t, "b3", []string{b2Addr})
+	defer b3.Close()
+
+	waitForPeers(t, b2, 2, 2*time.Second)
+
+	// Sub3 on broker 3
+	subSocket, _ := net.ListenPacket("udp", "127.0.0.1:0")
+	subTrans := transport.New(subSocket, transport.Config{})
+	defer subTrans.Close()
+	var received []protocol.Data
+	var mu sync.Mutex
+	go func() {
+		_ = subTrans.Serve(func(_ netip.AddrPort, pub protocol.Data) {
+			mu.Lock()
+			received = append(received, pub)
+			mu.Unlock()
+		})
+	}()
+
+	subCtrl, _, err := transport.Dial(b3Addr, protocol.RoleSubscriber, "sub3", subTrans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subCtrl.Close()
+
+	_ = protocol.WriteFrame(subCtrl, protocol.Subscribe{Filter: "alerts/*", QoS: protocol.G1})
+	time.Sleep(100 * time.Millisecond)
+
+	// Pub1 on broker 1
+	pubSocket, _ := net.ListenPacket("udp", "127.0.0.1:0")
+	pubTrans := transport.New(pubSocket, transport.Config{MaxRetries: transport.UnlimitedRetries})
+	defer pubTrans.Close()
+	go func() { _ = pubTrans.Serve(func(netip.AddrPort, protocol.Data) {}) }()
+
+	pubCtrl, pubBrokerData, err := transport.Dial(fmt.Sprintf("127.0.0.1:%d", b1.cfg.ControlPort), protocol.RolePublisher, "pub1", pubTrans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pubCtrl.Close()
+
+	// First publish: should arrive
+	_ = pubTrans.Send(pubBrokerData, protocol.Data{QoS: protocol.G1, MsgID: 10, Topic: "alerts/fire"})
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	countBefore := len(received)
+	mu.Unlock()
+	if countBefore != 1 {
+		t.Fatalf("expected 1 publication before unsubscribe, got %d", countBefore)
+	}
+
+	// Now sub3 unsubscribes
+	_ = protocol.WriteFrame(subCtrl, protocol.Unsubscribe{Filter: "alerts/*"})
+	time.Sleep(100 * time.Millisecond)
+
+	// Pub1 sends second publish
+	_ = pubTrans.Send(pubBrokerData, protocol.Data{QoS: protocol.G1, MsgID: 11, Topic: "alerts/fire"})
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	countAfter := len(received)
+	mu.Unlock()
+	if countAfter != 1 {
+		t.Fatalf("expected NO new publications after unsubscribe, got %d total", countAfter)
+	}
+	_ = b1Trans
+}
+
+// TestFederation_LateJoinInitialSync verifies that if subscriber exists on broker 1
+// before broker 2 connects, broker 2 gets synced on connection and can route to it.
+func TestFederation_LateJoinInitialSync(t *testing.T) {
+	// Broker 1 starts with no peers
+	b1, b1Addr, _ := startTestBroker(t, "b1", nil)
+	defer b1.Close()
+
+	// Sub1 subscribes on broker 1
+	subSocket, _ := net.ListenPacket("udp", "127.0.0.1:0")
+	subTrans := transport.New(subSocket, transport.Config{})
+	defer subTrans.Close()
+	var received []protocol.Data
+	var mu sync.Mutex
+	go func() {
+		_ = subTrans.Serve(func(_ netip.AddrPort, pub protocol.Data) {
+			mu.Lock()
+			received = append(received, pub)
+			mu.Unlock()
+		})
+	}()
+
+	subCtrl, _, err := transport.Dial(b1Addr, protocol.RoleSubscriber, "sub1", subTrans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subCtrl.Close()
+
+	_ = protocol.WriteFrame(subCtrl, protocol.Subscribe{Filter: "weather/*", QoS: protocol.G2})
+
+	// Broker 2 connects to Broker 1 AFTER sub1 has already subscribed!
+	b2, b2Addr, _ := startTestBroker(t, "b2", []string{b1Addr})
+	defer b2.Close()
+
+	waitForPeers(t, b1, 1, 2*time.Second)
+
+	// Pub2 connects to Broker 2 and publishes
+	pubSocket, _ := net.ListenPacket("udp", "127.0.0.1:0")
+	pubTrans := transport.New(pubSocket, transport.Config{MaxRetries: transport.UnlimitedRetries})
+	defer pubTrans.Close()
+	go func() { _ = pubTrans.Serve(func(netip.AddrPort, protocol.Data) {}) }()
+
+	pubCtrl, pubBrokerData, err := transport.Dial(b2Addr, protocol.RolePublisher, "pub2", pubTrans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pubCtrl.Close()
+
+	_ = pubTrans.Send(pubBrokerData, protocol.Data{QoS: protocol.G2, MsgID: 99, Topic: "weather/rain", Payload: []byte("heavy")})
+	time.Sleep(150 * time.Millisecond)
+
+	mu.Lock()
+	count := len(received)
+	mu.Unlock()
+	if count != 1 {
+		t.Fatalf("expected sub1 to receive publication via synced peer, got %d", count)
+	}
+}
+
+// TestFederation_SplitHorizonNoLoops verifies that when two brokers have subscribers
+// for the same topic, a publication does not echo back in an infinite loop.
+func TestFederation_SplitHorizonNoLoops(t *testing.T) {
+	b2, b2Addr, _ := startTestBroker(t, "b2", nil)
+	defer b2.Close()
+
+	b1, b1Addr, _ := startTestBroker(t, "b1", []string{b2Addr})
+	defer b1.Close()
+
+	waitForPeers(t, b2, 1, 2*time.Second)
+
+	// Sub1 on broker 1
+	sub1Socket, _ := net.ListenPacket("udp", "127.0.0.1:0")
+	sub1Trans := transport.New(sub1Socket, transport.Config{})
+	defer sub1Trans.Close()
+	var sub1Received []protocol.Data
+	var mu1 sync.Mutex
+	go func() {
+		_ = sub1Trans.Serve(func(_ netip.AddrPort, pub protocol.Data) {
+			mu1.Lock()
+			sub1Received = append(sub1Received, pub)
+			mu1.Unlock()
+		})
+	}()
+
+	sub1Ctrl, _, err := transport.Dial(b1Addr, protocol.RoleSubscriber, "sub1", sub1Trans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub1Ctrl.Close()
+	_ = protocol.WriteFrame(sub1Ctrl, protocol.Subscribe{Filter: "metrics/*", QoS: protocol.G1})
+
+	// Sub2 on broker 2
+	sub2Socket, _ := net.ListenPacket("udp", "127.0.0.1:0")
+	sub2Trans := transport.New(sub2Socket, transport.Config{})
+	defer sub2Trans.Close()
+	var sub2Received []protocol.Data
+	var mu2 sync.Mutex
+	go func() {
+		_ = sub2Trans.Serve(func(_ netip.AddrPort, pub protocol.Data) {
+			mu2.Lock()
+			sub2Received = append(sub2Received, pub)
+			mu2.Unlock()
+		})
+	}()
+
+	sub2Ctrl, _, err := transport.Dial(b2Addr, protocol.RoleSubscriber, "sub2", sub2Trans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub2Ctrl.Close()
+	_ = protocol.WriteFrame(sub2Ctrl, protocol.Subscribe{Filter: "metrics/*", QoS: protocol.G1})
+
+	time.Sleep(100 * time.Millisecond)
+
+	// Pub1 on broker 1 publishes
+	pubSocket, _ := net.ListenPacket("udp", "127.0.0.1:0")
+	pubTrans := transport.New(pubSocket, transport.Config{MaxRetries: transport.UnlimitedRetries})
+	defer pubTrans.Close()
+	go func() { _ = pubTrans.Serve(func(netip.AddrPort, protocol.Data) {}) }()
+
+	pubCtrl, pubBrokerData, err := transport.Dial(b1Addr, protocol.RolePublisher, "pub1", pubTrans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pubCtrl.Close()
+
+	_ = pubTrans.Send(pubBrokerData, protocol.Data{QoS: protocol.G1, MsgID: 42, Topic: "metrics/cpu"})
+	time.Sleep(150 * time.Millisecond)
+
+	mu1.Lock()
+	count1 := len(sub1Received)
+	mu1.Unlock()
+
+	mu2.Lock()
+	count2 := len(sub2Received)
+	mu2.Unlock()
+
+	if count1 != 1 {
+		t.Fatalf("sub1 should receive exactly 1 copy (no loop echoes), got %d", count1)
+	}
+	if count2 != 1 {
+		t.Fatalf("sub2 should receive exactly 1 copy, got %d", count2)
+	}
+}
+
+// TestFederation_PeerEvictionOnSilence verifies that when a peer stops ACKing datagrams,
+// it is evicted after evict_after expires.
+func TestFederation_PeerEvictionOnSilence(t *testing.T) {
+	b := createTestBroker()
+	b.cfg.EvictAfter = 100 * time.Millisecond
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	peerAddr := netip.MustParseAddrPort("127.0.0.1:8001")
+	peer := NewPeerSession("silentPeer", c1, peerAddr)
+	b.peers["silentPeer"] = peer
+	b.trie.AddSubscription(peer.subSession, "north/*", protocol.G1)
+
+	// Set unacknowledged state past evict_after
+	b.transport.(*fakeTransport).SetUnacked(peerAddr, 5, time.Now().Add(-200*time.Millisecond))
+
+	b.CheckEvictions()
+
+	b.mu.RLock()
+	_, stillExists := b.peers["silentPeer"]
+	b.mu.RUnlock()
+
+	// TCP connection should be closed
+	oneByte := make([]byte, 1)
+	_, err := c2.Read(oneByte)
+	if err == nil {
+		t.Fatalf("expected silent peer TCP connection to be closed by eviction")
+	}
+	_ = stillExists
+}
+
+// waitForPeers polls until broker has the expected number of connected peers or times out.
+func waitForPeers(t *testing.T, b *Broker, expected int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		b.mu.RLock()
+		count := len(b.peers)
+		b.mu.RUnlock()
+		if count >= expected {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("broker %s timed out waiting for %d peers", b.id, expected)
+}
+
+// TestFederation_MutualPeering_ThreeBrokersLine verifies that 3 brokers configured with
+// mutual peers (b1 <-> b2 <-> b3) resolve simultaneous connects cleanly and deliver multi-hop.
+func TestFederation_MutualPeering_ThreeBrokersLine(t *testing.T) {
+	// Pre-create listeners so we know all addresses before starting
+	l1, _ := net.Listen("tcp", "127.0.0.1:0")
+	b1Addr := l1.Addr().String()
+
+	l2, _ := net.Listen("tcp", "127.0.0.1:0")
+	b2Addr := l2.Addr().String()
+
+	l3, _ := net.Listen("tcp", "127.0.0.1:0")
+	b3Addr := l3.Addr().String()
+
+	// b1 connects to b2
+	b1, _, _ := startTestBroker(t, "b1", []string{b2Addr}, l1)
+	defer b1.Close()
+
+	// b2 connects to both b1 and b3 (mutual peering!)
+	b2, _, _ := startTestBroker(t, "b2", []string{b1Addr, b3Addr}, l2)
+	defer b2.Close()
+
+	// b3 connects to b2
+	b3, actualB3Addr, _ := startTestBroker(t, "b3", []string{b2Addr}, l3)
+	defer b3.Close()
+
+	waitForPeers(t, b1, 1, 3*time.Second)
+	waitForPeers(t, b2, 2, 3*time.Second)
+	waitForPeers(t, b3, 1, 3*time.Second)
+
+	// Connect sub3 to broker 3
+	subSocket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subTrans := transport.New(subSocket, transport.Config{})
+	defer subTrans.Close()
+
+	var receivedMu sync.Mutex
+	var received []protocol.Data
+	receivedCond := sync.NewCond(&receivedMu)
+
+	go func() {
+		_ = subTrans.Serve(func(_ netip.AddrPort, pub protocol.Data) {
+			receivedMu.Lock()
+			received = append(received, pub)
+			receivedCond.Broadcast()
+			receivedMu.Unlock()
+		})
+	}()
+
+	subCtrl, _, err := transport.Dial(actualB3Addr, protocol.RoleSubscriber, "sub3", subTrans)
+	if err != nil {
+		t.Fatalf("sub3 dial failed: %v", err)
+	}
+	defer subCtrl.Close()
+
+	err = protocol.WriteFrame(subCtrl, protocol.Subscribe{Filter: "mutual/test/*", QoS: protocol.G2})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+
+	// Connect pub1 to broker 1 and publish
+	pubSocket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubTrans := transport.New(pubSocket, transport.Config{MaxRetries: transport.UnlimitedRetries})
+	defer pubTrans.Close()
+	go func() { _ = pubTrans.Serve(func(netip.AddrPort, protocol.Data) {}) }()
+
+	pubCtrl, pubBrokerData, err := transport.Dial(fmt.Sprintf("127.0.0.1:%d", b1.cfg.ControlPort), protocol.RolePublisher, "pub1", pubTrans)
+	if err != nil {
+		t.Fatalf("pub1 dial failed: %v", err)
+	}
+	defer pubCtrl.Close()
+
+	for i := 1; i <= 3; i++ {
+		pub := protocol.Data{
+			QoS:     protocol.G2,
+			MsgID:   uint32(i),
+			Topic:   "mutual/test/room",
+			Payload: []byte("ping"),
+		}
+		if err := pubTrans.Send(pubBrokerData, pub); err != nil {
+			t.Fatalf("pub1 send failed: %v", err)
+		}
+	}
+
+	receivedMu.Lock()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(received) < 3 && time.Now().Before(deadline) {
+		receivedCond.Wait()
+	}
+	count := len(received)
+	receivedMu.Unlock()
+
+	if count != 3 {
+		t.Fatalf("expected 3 publications delivered across mutual peering chain, got %d", count)
+	}
+}

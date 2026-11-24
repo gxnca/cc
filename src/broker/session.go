@@ -147,3 +147,16 @@ func (s *SubscriberSession) DrainNodes() map[string]*TrieNode {
 	s.nodes = make(map[string]*TrieNode)
 	return nodes
 }
+
+// Filters returns a copy of all active filters for this subscriber session.
+func (s *SubscriberSession) Filters() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res := make([]string, 0, len(s.nodes))
+	for f := range s.nodes {
+		res = append(res, f)
+	}
+	return res
+}
+
