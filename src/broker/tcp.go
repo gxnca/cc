@@ -56,7 +56,7 @@ func (broker *Broker) HandleClient(conn net.Conn) {
 	}
 }
 
-// writeHelloOK accepts the session; it comes after registration because the client may send DATA as soon as it reads this, and transport ACKs before Deliver.
+// writeHelloOK accepts the session; a client's comes after registration because the client may send DATA as soon as it reads this, and transport ACKs before Deliver (a neighbour's comes first, see HandleIncomingPeer).
 func (broker *Broker) writeHelloOK(conn net.Conn) error {
 	return protocol.WriteFrame(conn, protocol.HelloOK{DataPort: uint16(broker.cfg.DataPort)})
 }
@@ -144,7 +144,7 @@ func (broker *Broker) HandleSubscriber(conn net.Conn, id string, addr netip.Addr
 	}
 }
 
-// HandleIncomingPeer serves a peer session initiated by a neighbor broker connecting to us.
+// HandleIncomingPeer answers HELLO_OK before servePeerSession's tie-break: a rejected dialer needs our data address to see it already has a session with us and wait instead of redialing, and no DATA crosses a neighbour session before a SUBSCRIBE does, which each side sends and reads only after registering.
 func (broker *Broker) HandleIncomingPeer(conn net.Conn, id string, addr netip.AddrPort) {
 	if err := broker.writeHelloOK(conn); err != nil {
 		return
