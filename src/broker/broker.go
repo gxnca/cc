@@ -254,6 +254,9 @@ func (broker *Broker) CheckEvictions() {
 	}
 }
 
+// announcedQoS is the qos of every SUBSCRIBE sent to a neighbour, so the link keeps each publication's own qos and only the subscriber's broker caps it.
+const announcedQoS = protocol.G2
+
 // BroadcastToPeers sends a SubControl message (e.g. SUBSCRIBE, UNSUBSCRIBE) to all connected peers except exceptAddr.
 func (broker *Broker) BroadcastToPeers(msg protocol.Control, exceptAddr netip.AddrPort) {
 	broker.mu.RLock()
@@ -273,35 +276,32 @@ func (broker *Broker) BroadcastToPeers(msg protocol.Control, exceptAddr netip.Ad
 // SyncSubscriptionsToPeer sends all currently active subscriptions (local and from other peers) to a newly connected peer.
 func (broker *Broker) SyncSubscriptionsToPeer(peer *PeerSession) {
 	broker.mu.RLock()
-	active := make(map[string]protocol.QoS)
+	active := make(map[string]struct{})
 
 	// 1. Local subscriptions (from subCounts and local subscribers)
 	for filter, count := range broker.subCounts {
 		if count > 0 {
-			active[filter] = protocol.G2
+			active[filter] = struct{}{}
 		}
 	}
-	for _, sub := range broker.subscribers {
-		for _, f := range sub.Filters() {
-			active[f] = protocol.G2
+	for _, subscriber := range broker.subscribers {
+		for _, filter := range subscriber.Filters() {
+			active[filter] = struct{}{}
 		}
 	}
 
 	// 2. Other peers (Split-Horizon: exclude subscriptions learned from this peer itself!)
 	for _, otherPeer := range broker.peers {
 		if otherPeer.dataAddr != peer.dataAddr {
-			for _, f := range otherPeer.subSession.Filters() {
-				active[f] = protocol.G2
+			for _, filter := range otherPeer.subSession.Filters() {
+				active[filter] = struct{}{}
 			}
 		}
 	}
 	broker.mu.RUnlock()
 
-	for filter, qos := range active {
-		_ = peer.SendControl(protocol.Subscribe{
-			Filter: filter,
-			QoS:    qos,
-		})
+	for filter := range active {
+		_ = peer.SendControl(protocol.Subscribe{Filter: filter, QoS: announcedQoS})
 	}
 }
 
@@ -315,7 +315,7 @@ func (broker *Broker) AddLocalSubscription(subscriber *SubscriberSession, filter
 	broker.mu.Unlock()
 
 	if isFirst {
-		broker.BroadcastToPeers(protocol.Subscribe{Filter: filter, QoS: qos}, netip.AddrPort{})
+		broker.BroadcastToPeers(protocol.Subscribe{Filter: filter, QoS: announcedQoS}, netip.AddrPort{})
 	}
 }
 

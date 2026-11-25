@@ -156,12 +156,12 @@ func (broker *Broker) servePeerSession(conn net.Conn, id string, addr netip.Addr
 	peerKey := addr.String()
 
 	var localAddr netip.AddrPort
-	if ip, err := netip.ParseAddr(broker.cfg.Bind); err == nil {
-		localAddr = netip.AddrPortFrom(ip.Unmap(), uint16(broker.cfg.DataPort))
+	if bindIP, err := netip.ParseAddr(broker.cfg.Bind); err == nil {
+		localAddr = netip.AddrPortFrom(bindIP.Unmap(), uint16(broker.cfg.DataPort))
 	} else {
 		localAddr = netip.AddrPortFrom(netip.IPv4Unspecified(), uint16(broker.cfg.DataPort))
 	}
-	cmp := localAddr.Compare(addr)
+	localVsPeer := localAddr.Compare(addr)
 
 	broker.mu.Lock()
 	existing := broker.peers[peerKey]
@@ -169,7 +169,7 @@ func (broker *Broker) servePeerSession(conn net.Conn, id string, addr netip.Addr
 		// Tie-breaking for simultaneous connect: connection initiated by lower AddrPort wins.
 		// If outgoing and local > peer, we shouldn't have initiated; reject this outgoing connection.
 		// If incoming and peer > local, the peer shouldn't have initiated; reject this incoming connection.
-		if (isOutgoing && cmp > 0) || (!isOutgoing && cmp < 0) {
+		if (isOutgoing && localVsPeer > 0) || (!isOutgoing && localVsPeer < 0) {
 			broker.mu.Unlock()
 			return
 		}
@@ -206,7 +206,7 @@ func (broker *Broker) servePeerSession(conn net.Conn, id string, addr netip.Addr
 		switch message := frame.(type) {
 		case protocol.Subscribe:
 			broker.trie.AddSubscription(peer.subSession, message.Filter, message.QoS)
-			broker.BroadcastToPeers(message, addr)
+			broker.BroadcastToPeers(protocol.Subscribe{Filter: message.Filter, QoS: announcedQoS}, addr)
 		case protocol.Unsubscribe:
 			broker.trie.RemoveSubscription(peer.subSession, message.Filter)
 			broker.BroadcastToPeers(message, addr)

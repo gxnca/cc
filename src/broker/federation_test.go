@@ -539,3 +539,125 @@ func TestFederation_MutualPeering_ThreeBrokersLine(t *testing.T) {
 		t.Fatalf("expected 3 publications delivered across mutual peering chain, got %d", count)
 	}
 }
+
+// TestFederation_G2SubscriberAfterG1GetsG2 verifies that a G2 subscriber on b2 that joins after a G1 subscriber on the same filter gets b1's G2 publications as G2.
+func TestFederation_G2SubscriberAfterG1GetsG2(t *testing.T) {
+	b2, b2Addr, _ := startTestBroker(t, "b2", nil)
+	defer b2.Close()
+	b1, b1Addr, _ := startTestBroker(t, "b1", []string{b2Addr})
+	defer b1.Close()
+	waitForPeers(t, b2, 1, 2*time.Second)
+
+	subscriberG1 := startTestClient(t, b2Addr, protocol.RoleSubscriber, "subG1")
+	subscriberG2 := startTestClient(t, b2Addr, protocol.RoleSubscriber, "subG2")
+	subscriberG1.subscribe(t, "north/*", protocol.G1)
+	waitUntil(t, func() bool { return forwardsToPeer(b1, "north/temp") })
+	subscriberG2.subscribe(t, "north/*", protocol.G2)
+	waitUntil(t, func() bool { return deliversLocally(b2, "subG2", "north/temp") })
+
+	publisher := startTestClient(t, b1Addr, protocol.RolePublisher, "pub1")
+	publisher.publish(t, protocol.Data{QoS: protocol.G2, MsgID: 1, Topic: "north/temp", Payload: []byte("x")})
+
+	received := subscriberG2.waitForReceived(t, 1)
+	if received[0].QoS != protocol.G2 {
+		t.Fatalf("subG2 got qos %d, want G2", received[0].QoS)
+	}
+}
+
+// testClient is a publisher or subscriber over loopback that records the publications it receives.
+type testClient struct {
+	control    net.Conn
+	events     *transport.Conn
+	brokerData netip.AddrPort
+
+	mu       sync.Mutex
+	received []protocol.Data
+}
+
+// startTestClient opens a UDP socket and runs the SubControl handshake with the broker at brokerAddr as role.
+func startTestClient(t *testing.T, brokerAddr string, role protocol.Role, id string) *testClient {
+	t.Helper()
+	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &testClient{events: transport.New(socket)}
+	go func() {
+		_ = client.events.Serve(func(_ netip.AddrPort, publication protocol.Data) {
+			client.mu.Lock()
+			client.received = append(client.received, publication)
+			client.mu.Unlock()
+		})
+	}()
+	client.control, client.brokerData, err = transport.Dial(brokerAddr, role, id, client.events)
+	if err != nil {
+		_ = client.events.Close()
+		t.Fatalf("%s dial: %v", id, err)
+	}
+	t.Cleanup(func() {
+		_ = client.control.Close()
+		_ = client.events.Close()
+	})
+	return client
+}
+
+// subscribe sends SUBSCRIBE for filter with qos.
+func (client *testClient) subscribe(t *testing.T, filter string, qos protocol.QoS) {
+	t.Helper()
+	if err := protocol.WriteFrame(client.control, protocol.Subscribe{Filter: filter, QoS: qos}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// publish sends publication to the client's broker.
+func (client *testClient) publish(t *testing.T, publication protocol.Data) {
+	t.Helper()
+	if err := client.events.Send(client.brokerData, publication); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// waitForReceived returns the received publications once there are count of them, failing after 2 s.
+func (client *testClient) waitForReceived(t *testing.T, count int) []protocol.Data {
+	t.Helper()
+	var received []protocol.Data
+	waitUntil(t, func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		received = append([]protocol.Data(nil), client.received...)
+		return len(received) >= count
+	})
+	return received
+}
+
+// waitUntil polls condition every 10 ms and fails the test if it is still false after 2 s.
+func waitUntil(t *testing.T, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !condition() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition still false after 2 s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// forwardsToPeer reports whether broker forwards a publication on topic to any neighbour.
+func forwardsToPeer(broker *Broker, topic string) bool {
+	broker.mu.RLock()
+	defer broker.mu.RUnlock()
+	for _, peer := range broker.peers {
+		if broker.trie.IsSubscribed(peer.subSession, topic) {
+			return true
+		}
+	}
+	return false
+}
+
+// deliversLocally reports whether broker delivers a publication on topic to its subscriber id.
+func deliversLocally(broker *Broker, id, topic string) bool {
+	broker.mu.RLock()
+	defer broker.mu.RUnlock()
+	subscriber := broker.subscribers[id]
+	return subscriber != nil && broker.trie.IsSubscribed(subscriber, topic)
+}
