@@ -353,7 +353,7 @@ func Dial(brokerControl string, role protocol.Role, id string, c *Conn) (ctrl ne
 	if err != nil {
 		return nil, netip.AddrPort{}, err
 	}
-	brokerData, err = handshake(ctrl, role, id, c.LocalPort())
+	brokerData, err = Handshake(ctrl, role, id, c.LocalPort())
 	if err != nil {
 		ctrl.Close()
 		return nil, netip.AddrPort{}, err
@@ -362,20 +362,21 @@ func Dial(brokerControl string, role protocol.Role, id string, c *Conn) (ctrl ne
 	return ctrl, brokerData, nil
 }
 
-func handshake(ctrl net.Conn, role protocol.Role, id string, udpPort uint16) (netip.AddrPort, error) {
+// Handshake sends HELLO on the TCP connection ctrl and returns the broker's data address (its IP + HELLO_OK.DataPort); it fails if HELLO_OK does not arrive within handshakeTimeout.
+func Handshake(ctrl net.Conn, role protocol.Role, id string, udpPort uint16) (netip.AddrPort, error) {
 	ctrl.SetDeadline(time.Now().Add(handshakeTimeout))
 	if err := protocol.WriteFrame(ctrl, protocol.Hello{Role: role, UDPPort: udpPort, ID: id}); err != nil {
 		return netip.AddrPort{}, err
 	}
-	m, err := protocol.ReadFrame(ctrl)
+	frame, err := protocol.ReadFrame(ctrl)
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
-	ok, isOK := m.(protocol.HelloOK)
-	if !isOK {
-		return netip.AddrPort{}, fmt.Errorf("transport: expected HELLO_OK, got %T", m)
+	helloOK, isHelloOK := frame.(protocol.HelloOK)
+	if !isHelloOK {
+		return netip.AddrPort{}, fmt.Errorf("transport: expected HELLO_OK, got %T", frame)
 	}
 	ctrl.SetDeadline(time.Time{})
-	ip := ctrl.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
-	return netip.AddrPortFrom(ip, ok.DataPort), nil
+	brokerIP := ctrl.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
+	return netip.AddrPortFrom(brokerIP, helloOK.DataPort), nil
 }

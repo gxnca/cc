@@ -29,7 +29,9 @@
 //
 // Dial retries a refused connect every 200 ms for up to 10 s, sends HELLO with
 // the Conn's UDP port and returns only after HELLO_OK, with the broker's data
-// address already added as a peer.
+// address already added as a peer. Handshake is that HELLO -> HELLO_OK step
+// alone, with the same 10 s timeout, for a broker dialing a neighbour: it
+// redials on its own and adds the peer only after its tie-break.
 package transport
 
 // TODO(report): timers table: RTO, max retries, window, with values and what happens on expiry

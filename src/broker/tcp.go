@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"cc/protocol"
+	"cc/transport"
 )
 
 // AcceptTCP runs HandleClient on its own goroutine for each SubControl connection until the listener closes.
@@ -221,6 +222,7 @@ func (broker *Broker) ConnectPeers() {
 	}
 }
 
+// connectPeer keeps a session with the neighbour at peerControl, redialing whenever the dial or handshake fails or the session ends, until the broker closes.
 func (broker *Broker) connectPeer(peerControl string) {
 	for {
 		select {
@@ -239,38 +241,16 @@ func (broker *Broker) connectPeer(peerControl string) {
 			}
 		}
 
-		hello := protocol.Hello{
-			Role:    protocol.RoleBroker,
-			UDPPort: uint16(broker.cfg.DataPort),
-			ID:      broker.id,
-		}
-		if err := protocol.WriteFrame(conn, hello); err != nil {
-			conn.Close()
-			time.Sleep(200 * time.Millisecond)
-			continue
-		}
-
-		frame, err := protocol.ReadFrame(conn)
+		peerDataAddr, err := transport.Handshake(conn, protocol.RoleBroker, broker.id, uint16(broker.cfg.DataPort))
 		if err != nil {
 			conn.Close()
-			time.Sleep(200 * time.Millisecond)
-			continue
+			select {
+			case <-broker.done:
+				return
+			case <-time.After(200 * time.Millisecond):
+				continue
+			}
 		}
-
-		helloOK, ok := frame.(protocol.HelloOK)
-		if !ok {
-			conn.Close()
-			time.Sleep(200 * time.Millisecond)
-			continue
-		}
-
-		tcpRemote, ok := conn.RemoteAddr().(*net.TCPAddr)
-		if !ok {
-			conn.Close()
-			return
-		}
-
-		peerDataAddr := netip.AddrPortFrom(tcpRemote.AddrPort().Addr().Unmap(), helloOK.DataPort)
 
 		broker.servePeerSession(conn, peerControl, peerDataAddr, true)
 		conn.Close()
