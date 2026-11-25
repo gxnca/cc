@@ -7,17 +7,23 @@
 // Send and SendBatch give each datagram the next seq of its peer and block
 // while the peer has 8 datagrams waiting for an ACK. SendBatch packs several
 // publications into one BUNDLE, sent, ACKed and retransmitted as one datagram.
+// What goes in a BUNDLE is decided by the sender roles; see common.BundleHold.
+//
+// Each ACK also reports which of the 8 seqs before its own the receiver has,
+// so a datagram whose ACK was lost is confirmed by a later ACK instead of
+// being resent.
 //
 // A datagram is resent with the same seq when its timer expires: first after
 // the peer's RTO (from measured RTTs), then doubling up to 1 s. It is also
 // resent early once a later datagram is ACKed and it has waited a bit longer
-// than the RTT. After MaxRetries retransmissions it is dropped and no longer
-// counts in Unacked. With UnlimitedRetries it is resent until its peer is
-// removed.
+// than the RTT. There is no retry limit: a datagram is resent until its ACK
+// arrives or its peer is removed (the broker evicts a silent subscriber; the
+// publisher closes its Conn at the end of drain).
 //
 // Serve accepts datagrams only from peers added with AddPeer, drops malformed
 // ones, and ACKs every DATA and BUNDLE, duplicates included, before passing
-// on its publications.
+// on its publications. Adding a peer again forgets the seqs received from it,
+// since a new session numbers from 0 again.
 //
 // # Session
 //

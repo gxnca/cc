@@ -4,7 +4,9 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
+	"cc/common"
 	"cc/protocol"
 )
 
@@ -34,9 +36,11 @@ type SubscriberSession struct {
 	closed bool
 
 	// queue has no size limit: dropping would lose a publication already ACKed to its publisher; eviction bounds it.
-	queue []protocol.Data
+	queue    []protocol.Data
+	queuedAt []time.Time // when each queued publication was enqueued
 
-	queueChanged *sync.Cond // wakes Dequeue on Enqueue and Close
+	queueChanged *sync.Cond    // wakes Dequeue and WaitForBundle on Enqueue and Close
+	hold         time.Duration // see WaitForBundle; common.BundleHold outside tests
 
 	// nodes maps each filter of this subscriber to its trie node, for removal without a walk.
 	nodes map[string]*TrieNode
@@ -49,6 +53,7 @@ func NewSubscriberSession(id string, conn net.Conn, addr netip.AddrPort) *Subscr
 		tcpConn:  conn,
 		dataAddr: addr,
 		nodes:    make(map[string]*TrieNode),
+		hold:     common.BundleHold,
 	}
 	session.queueChanged = sync.NewCond(&session.mu)
 	return session
@@ -64,8 +69,29 @@ func (s *SubscriberSession) Enqueue(d protocol.Data) bool {
 	}
 
 	s.queue = append(s.queue, d)
+	s.queuedAt = append(s.queuedAt, time.Now())
 	s.queueChanged.Signal()
 	return true
+}
+
+// WaitForBundle blocks until a publication is queued; then, if linkBusy, until the oldest has waited hold, more than one BUNDLE is queued or the session closes. False once the session is closed.
+func (s *SubscriberSession) WaitForBundle(linkBusy func() bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for len(s.queue) == 0 && !s.closed {
+		s.queueChanged.Wait()
+	}
+	if s.closed {
+		return false
+	}
+	// An idle link sends at once; a busy one would get a lone publication now and a full BUNDLE an RTT later, so it waits briefly to fill this one
+	if linkBusy() {
+		common.WaitUntil(s.queueChanged, s.queuedAt[0].Add(s.hold), func() bool {
+			return s.closed || 1+protocol.BundleFit(s.queue[0], s.queue[1:]) < len(s.queue)
+		})
+	}
+	return !s.closed
 }
 
 // Dequeue blocks until a publication is queued and returns the oldest; it returns false once the session is closed.
@@ -83,6 +109,7 @@ func (s *SubscriberSession) Dequeue() (protocol.Data, bool) {
 	next := s.queue[0]
 	s.queue[0] = protocol.Data{} // lets the payload be freed while the queue lives on
 	s.queue = s.queue[1:]
+	s.queuedAt = s.queuedAt[1:]
 	return next, true
 }
 
@@ -95,6 +122,7 @@ func (s *SubscriberSession) FillBundle(first protocol.Data) []protocol.Data {
 	bundle := append([]protocol.Data{first}, s.queue[:fitting]...)
 	clear(s.queue[:fitting]) // lets the payloads be freed while the queue lives on
 	s.queue = s.queue[fitting:]
+	s.queuedAt = s.queuedAt[fitting:]
 	return bundle
 }
 
@@ -114,6 +142,7 @@ func (s *SubscriberSession) Close() error {
 	}
 
 	s.queue = nil
+	s.queuedAt = nil
 	s.queueChanged.Broadcast()
 	return err
 }

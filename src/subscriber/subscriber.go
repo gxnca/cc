@@ -32,8 +32,7 @@ func Run(id, configPath string) error {
 		return err
 	}
 
-	// The subscriber never sends DATA, so window and retransmission settings are unused
-	connection := transport.New(socket, transport.Config{})
+	connection := transport.New(socket)
 	defer connection.Close()
 
 	failure := make(chan error, 1)

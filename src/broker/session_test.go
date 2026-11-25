@@ -102,7 +102,7 @@ func TestSubscriberSession_FillBundleStopsAtMaxBundleLength(t *testing.T) {
 	defer peerEnd.Close()
 	subscriber := NewSubscriberSession("sub1", sessionEnd, netip.MustParseAddrPort("127.0.0.1:9001"))
 
-	// 7 + 2*609 = 1225 bytes fit in MaxBundleLength, a third 609-byte record does not
+	// 8 + 2 (topic table) + 2*607 = 1224 bytes fit in MaxBundleLength, a third 607-byte record does not
 	payload := make([]byte, 600)
 	for msgID := uint32(1); msgID <= 4; msgID++ {
 		subscriber.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: msgID, Topic: "t", Payload: payload})
@@ -123,5 +123,47 @@ func TestSubscriberSession_FillBundleStopsAtMaxBundleLength(t *testing.T) {
 	next, _ := subscriber.Dequeue()
 	if got := msgIDs(subscriber.FillBundle(next)); !slices.Equal(got, []uint32{3, 4}) {
 		t.Fatalf("second bundle has msg_ids %v, want [3 4]", got)
+	}
+}
+
+// TestSubscriberSession_WaitForBundle: an idle link sends at once; a busy one waits up to hold for more, unless more than one BUNDLE is already queued or the session closes.
+func TestSubscriberSession_WaitForBundle(t *testing.T) {
+	const hold = 200 * time.Millisecond
+	publication := protocol.Data{QoS: protocol.G1, Topic: "north/station7/temperature", Payload: []byte("reading=1")}
+	testCases := []struct {
+		name      string
+		linkBusy  bool
+		queued    int
+		closeSoon bool
+		wantOK    bool
+		wantAtMin time.Duration
+		wantAtMax time.Duration
+	}{
+		{"idle link, one queued", false, 1, false, true, 0, hold / 2},
+		{"busy link, one queued", true, 1, false, true, hold, 10 * hold},
+		{"busy link, more than a BUNDLE queued", true, 100, false, true, 0, hold / 2},
+		{"busy link, session closed during the hold", true, 1, true, false, 0, hold / 2},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			sessionEnd, peerEnd := net.Pipe()
+			defer sessionEnd.Close()
+			defer peerEnd.Close()
+			subscriber := NewSubscriberSession("sub1", sessionEnd, netip.MustParseAddrPort("127.0.0.1:9001"))
+			subscriber.hold = hold
+			for range testCase.queued {
+				subscriber.Enqueue(publication)
+			}
+			if testCase.closeSoon {
+				time.AfterFunc(hold/10, func() { subscriber.Close() })
+			}
+			start := time.Now()
+			if ok := subscriber.WaitForBundle(func() bool { return testCase.linkBusy }); ok != testCase.wantOK {
+				t.Fatalf("WaitForBundle = %v, want %v", ok, testCase.wantOK)
+			}
+			if waited := time.Since(start); waited < testCase.wantAtMin || waited > testCase.wantAtMax {
+				t.Errorf("waited %v, want between %v and %v", waited, testCase.wantAtMin, testCase.wantAtMax)
+			}
+		})
 	}
 }

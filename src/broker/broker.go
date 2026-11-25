@@ -69,9 +69,7 @@ func Run(id, configPath string) error {
 		return fmt.Errorf("broker %s listen udp %s: %w", id, udpAddr, err)
 	}
 
-	connection := transport.New(udpConn, transport.Config{
-		MaxRetries: transport.UnlimitedRetries,
-	})
+	connection := transport.New(udpConn)
 	broker.transport = connection
 
 	serveFailure := make(chan error, 1)
@@ -180,7 +178,14 @@ func (broker *Broker) isAllowedSource(address netip.AddrPort) bool {
 
 // SubscriberSender sends one subscriber's queued publications until its session closes; the filter check comes after the window wait, so an UNSUBSCRIBE during the wait counts.
 func (broker *Broker) SubscriberSender(subscriber *SubscriberSession) {
+	linkBusy := func() bool {
+		inFlight, _ := broker.transport.Unacked(subscriber.dataAddr)
+		return inFlight > 0
+	}
 	for {
+		if !subscriber.WaitForBundle(linkBusy) {
+			return
+		}
 		publication, ok := subscriber.Dequeue()
 		if !ok {
 			return

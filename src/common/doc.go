@@ -1,5 +1,5 @@
-// Package common reads the configuration file and writes the publication and
-// delivery logs.
+// Package common reads the configuration file, writes the publication and
+// delivery logs, and holds the bundle hold the sender roles share.
 //
 // # Configuration
 //
@@ -19,4 +19,11 @@
 // Each line is `<unix_ms> <id> <topic> <msg_id>`, written in one write, so it
 // survives SIGKILL and lines from several goroutines never mix. OpenLog
 // replaces a log left by an earlier run.
+//
+// # Bundle hold
+//
+// The publisher and the broker's per-subscriber senders share one rule for
+// when queued publications leave: at once if the link has nothing in flight;
+// otherwise once the oldest has waited BundleHold (2 ms), more than one
+// BUNDLE is queued or the queue closes. WaitUntil is the timed wait both use.
 package common

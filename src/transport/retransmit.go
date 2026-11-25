@@ -51,11 +51,6 @@ func (connection *Conn) checkFastRetransmit(destination *peer, from netip.AddrPo
 			continue
 		}
 		datagram.retransmissions++
-		if connection.cfg.MaxRetries != UnlimitedRetries && datagram.retransmissions > connection.cfg.MaxRetries {
-			delete(destination.pending, seq)
-			destination.cond.Signal()
-			continue
-		}
 		datagram.lastSent = now
 		connection.pc.WriteTo(datagram.encoded, net.UDPAddrFromAddrPort(from))
 		datagram.timer.Reset(datagram.interval)

@@ -53,6 +53,8 @@ func (sender *fakeSender) SendBatch(peer netip.AddrPort, batch []protocol.Data) 
 	return nil
 }
 
+func (sender *fakeSender) WaitForWindow(peer netip.AddrPort) error { return nil }
+
 func (sender *fakeSender) Unacked(peer netip.AddrPort) (int, time.Time) {
 	sender.mutex.Lock()
 	defer sender.mutex.Unlock()
@@ -314,4 +316,55 @@ func TestPublishAllBundlesWhatQueuesWhileSending(t *testing.T) {
 	if !slices.ContainsFunc(sender.batches, func(batch []protocol.Data) bool { return len(batch) > 1 }) {
 		t.Fatalf("no publications sent together: %+v", sender.batches)
 	}
+}
+
+// TestOutboxWaitForBundle: an idle link sends at once; a busy one waits up to hold for more, unless more than one BUNDLE is already queued.
+func TestOutboxWaitForBundle(t *testing.T) {
+	const hold = 200 * time.Millisecond
+	publication := protocol.Data{QoS: protocol.G1, Topic: "north/station7/temperature", Payload: []byte("reading=1")}
+	testCases := []struct {
+		name      string
+		linkBusy  bool
+		queued    int
+		wantAtMin time.Duration
+		wantAtMax time.Duration
+	}{
+		{"idle link, one queued", false, 1, 0, hold / 2},
+		{"busy link, one queued", true, 1, hold, 10 * hold},
+		{"busy link, more than a BUNDLE queued", true, 100, 0, hold / 2},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			outbox := newPublisherOutbox()
+			outbox.hold = hold
+			for range testCase.queued {
+				if err := outbox.Enqueue(publication); err != nil {
+					t.Fatal(err)
+				}
+			}
+			start := time.Now()
+			if !outbox.WaitForBundle(func() bool { return testCase.linkBusy }) {
+				t.Fatal("WaitForBundle = false with publications queued")
+			}
+			if waited := time.Since(start); waited < testCase.wantAtMin || waited > testCase.wantAtMax {
+				t.Errorf("waited %v, want between %v and %v", waited, testCase.wantAtMin, testCase.wantAtMax)
+			}
+		})
+	}
+
+	t.Run("busy link, outbox closed during the hold", func(t *testing.T) {
+		outbox := newPublisherOutbox()
+		outbox.hold = hold
+		if err := outbox.Enqueue(publication); err != nil {
+			t.Fatal(err)
+		}
+		time.AfterFunc(hold/10, outbox.Close)
+		start := time.Now()
+		if !outbox.WaitForBundle(func() bool { return true }) {
+			t.Fatal("WaitForBundle = false with a publication still queued")
+		}
+		if waited := time.Since(start); waited > hold/2 {
+			t.Errorf("waited %v after Close, want the hold cut short", waited)
+		}
+	})
 }
