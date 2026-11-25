@@ -47,7 +47,7 @@ func startTestBroker(t *testing.T, id string, peers []string, existingListener .
 
 	b := NewBroker(cfg)
 	b.id = id
-	trans := transport.New(udpConn, transport.Config{MaxRetries: transport.UnlimitedRetries})
+	trans := transport.New(udpConn)
 	b.transport = trans
 	b.tcpListener = tcpListener
 
@@ -83,7 +83,7 @@ func TestFederation_ThreeBrokersLine_MultiHopDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	subTrans := transport.New(subSocket, transport.Config{})
+	subTrans := transport.New(subSocket)
 	defer subTrans.Close()
 
 	var receivedMu sync.Mutex
@@ -122,7 +122,7 @@ func TestFederation_ThreeBrokersLine_MultiHopDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pubTrans := transport.New(pubSocket, transport.Config{MaxRetries: transport.UnlimitedRetries})
+	pubTrans := transport.New(pubSocket)
 	defer pubTrans.Close()
 	go func() { _ = pubTrans.Serve(func(netip.AddrPort, protocol.Data) {}) }()
 
@@ -184,7 +184,7 @@ func TestFederation_UnsubscribeStopsUpstreamTraffic(t *testing.T) {
 
 	// Sub3 on broker 3
 	subSocket, _ := net.ListenPacket("udp", "127.0.0.1:0")
-	subTrans := transport.New(subSocket, transport.Config{})
+	subTrans := transport.New(subSocket)
 	defer subTrans.Close()
 	var received []protocol.Data
 	var mu sync.Mutex
@@ -207,7 +207,7 @@ func TestFederation_UnsubscribeStopsUpstreamTraffic(t *testing.T) {
 
 	// Pub1 on broker 1
 	pubSocket, _ := net.ListenPacket("udp", "127.0.0.1:0")
-	pubTrans := transport.New(pubSocket, transport.Config{MaxRetries: transport.UnlimitedRetries})
+	pubTrans := transport.New(pubSocket)
 	defer pubTrans.Close()
 	go func() { _ = pubTrans.Serve(func(netip.AddrPort, protocol.Data) {}) }()
 
@@ -254,7 +254,7 @@ func TestFederation_LateJoinInitialSync(t *testing.T) {
 
 	// Sub1 subscribes on broker 1
 	subSocket, _ := net.ListenPacket("udp", "127.0.0.1:0")
-	subTrans := transport.New(subSocket, transport.Config{})
+	subTrans := transport.New(subSocket)
 	defer subTrans.Close()
 	var received []protocol.Data
 	var mu sync.Mutex
@@ -282,7 +282,7 @@ func TestFederation_LateJoinInitialSync(t *testing.T) {
 
 	// Pub2 connects to Broker 2 and publishes
 	pubSocket, _ := net.ListenPacket("udp", "127.0.0.1:0")
-	pubTrans := transport.New(pubSocket, transport.Config{MaxRetries: transport.UnlimitedRetries})
+	pubTrans := transport.New(pubSocket)
 	defer pubTrans.Close()
 	go func() { _ = pubTrans.Serve(func(netip.AddrPort, protocol.Data) {}) }()
 
@@ -316,7 +316,7 @@ func TestFederation_SplitHorizonNoLoops(t *testing.T) {
 
 	// Sub1 on broker 1
 	sub1Socket, _ := net.ListenPacket("udp", "127.0.0.1:0")
-	sub1Trans := transport.New(sub1Socket, transport.Config{})
+	sub1Trans := transport.New(sub1Socket)
 	defer sub1Trans.Close()
 	var sub1Received []protocol.Data
 	var mu1 sync.Mutex
@@ -337,7 +337,7 @@ func TestFederation_SplitHorizonNoLoops(t *testing.T) {
 
 	// Sub2 on broker 2
 	sub2Socket, _ := net.ListenPacket("udp", "127.0.0.1:0")
-	sub2Trans := transport.New(sub2Socket, transport.Config{})
+	sub2Trans := transport.New(sub2Socket)
 	defer sub2Trans.Close()
 	var sub2Received []protocol.Data
 	var mu2 sync.Mutex
@@ -360,7 +360,7 @@ func TestFederation_SplitHorizonNoLoops(t *testing.T) {
 
 	// Pub1 on broker 1 publishes
 	pubSocket, _ := net.ListenPacket("udp", "127.0.0.1:0")
-	pubTrans := transport.New(pubSocket, transport.Config{MaxRetries: transport.UnlimitedRetries})
+	pubTrans := transport.New(pubSocket)
 	defer pubTrans.Close()
 	go func() { _ = pubTrans.Serve(func(netip.AddrPort, protocol.Data) {}) }()
 
@@ -471,7 +471,7 @@ func TestFederation_MutualPeering_ThreeBrokersLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	subTrans := transport.New(subSocket, transport.Config{})
+	subTrans := transport.New(subSocket)
 	defer subTrans.Close()
 
 	var receivedMu sync.Mutex
@@ -505,7 +505,7 @@ func TestFederation_MutualPeering_ThreeBrokersLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pubTrans := transport.New(pubSocket, transport.Config{MaxRetries: transport.UnlimitedRetries})
+	pubTrans := transport.New(pubSocket)
 	defer pubTrans.Close()
 	go func() { _ = pubTrans.Serve(func(netip.AddrPort, protocol.Data) {}) }()
 
