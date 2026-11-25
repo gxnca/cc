@@ -29,8 +29,8 @@ var eventCases = []struct {
 	}}, slices.Concat(
 		[]byte{0x30, 0, 0, 0, 4, 0, 2, 2},
 		[]byte{5}, []byte("a/b/c"), []byte{5}, []byte("x/y/z"),
-		[]byte{1, 0, 0, 0, 8, 0, 1}, []byte("1"),
-		[]byte{2, 0, 0, 0, 9, 1, 0},
+		[]byte{0x00, 0, 0, 0, 8, 1}, []byte("1"),
+		[]byte{0x81, 0, 0, 0, 9, 0},
 	)},
 	{"BUNDLE topic reused after another", Bundle{Seq: 5, Items: []Data{
 		{QoS: G1, Seq: 5, MsgID: 1, Topic: "a/b/c", Payload: []byte("1")},
@@ -39,9 +39,9 @@ var eventCases = []struct {
 	}}, slices.Concat(
 		[]byte{0x30, 0, 0, 0, 5, 0, 3, 2},
 		[]byte{5}, []byte("a/b/c"), []byte{5}, []byte("x/y/z"),
-		[]byte{1, 0, 0, 0, 1, 0, 1}, []byte("1"),
-		[]byte{2, 0, 0, 0, 2, 1, 1}, []byte("2"),
-		[]byte{1, 0, 0, 0, 3, 0, 1}, []byte("3"),
+		[]byte{0x00, 0, 0, 0, 1, 1}, []byte("1"),
+		[]byte{0x81, 0, 0, 0, 2, 1}, []byte("2"),
+		[]byte{0x00, 0, 0, 0, 3, 1}, []byte("3"),
 	)},
 	// 127 is the largest payload_len in one varint byte; 128 = 0b1_0000000 takes two, low 7 bits first with the continuation bit set
 	{"BUNDLE payload_len 127 and 128", Bundle{Seq: 6, Items: []Data{
@@ -50,8 +50,8 @@ var eventCases = []struct {
 	}}, slices.Concat(
 		[]byte{0x30, 0, 0, 0, 6, 0, 2, 1},
 		[]byte{5}, []byte("a/b/c"),
-		[]byte{1, 0, 0, 0, 1, 0, 0x7F}, bytes.Repeat([]byte("x"), 127),
-		[]byte{1, 0, 0, 0, 2, 0, 0x80, 0x01}, bytes.Repeat([]byte("y"), 128),
+		[]byte{0x00, 0, 0, 0, 1, 0x7F}, bytes.Repeat([]byte("x"), 127),
+		[]byte{0x00, 0, 0, 0, 2, 0x80, 0x01}, bytes.Repeat([]byte("y"), 128),
 	)},
 }
 
@@ -138,21 +138,23 @@ func TestEventDecodeMalformed(t *testing.T) {
 		return changed
 	}
 	malformedDatagrams := map[string][]byte{
-		"unknown type 0":                  {0x00},
-		"unknown type 4, ACK-sized":       {0x40, 0, 0, 0, 3, 0},
-		"highest type 15":                 {0xF0, 0, 0, 0, 3},
-		"topic_len past the end":          withByte(9, 28),
-		"topic_len claims 255":            {0x10, 0, 0, 0, 1, 0, 0, 0, 1, 0xFF},
-		"BUNDLE record qos 0":             {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 0, 0, 0, 0, 1, 0, 0},
-		"BUNDLE topic index 1 of 1":       {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 1, 0},
-		"BUNDLE record, no table":         {0x30, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0},
+		"unknown type 0":               {0x00},
+		"unknown type 4, ACK-sized":    {0x40, 0, 0, 0, 3, 0},
+		"highest type 15":              {0xF0, 0, 0, 0, 3},
+		"topic_len past the end":       withByte(9, 28),
+		"topic_len claims 255":         {0x10, 0, 0, 0, 1, 0, 0, 0, 1, 0xFF},
+		"BUNDLE topic index 1 of 1":    {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 0x01, 0, 0, 0, 1, 0},
+		"BUNDLE G2 topic index 1 of 1": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 0x81, 0, 0, 0, 1, 0},
+		"BUNDLE record, no table":      {0x30, 0, 0, 0, 1, 0, 1, 0, 0x00, 0, 0, 0, 1, 0},
+		// 129 empty topics and no records: only the table size is wrong
+		"BUNDLE table of 129 topics":      append([]byte{0x30, 0, 0, 0, 1, 0, 0, 129}, make([]byte, 129)...),
 		"BUNDLE count 65535, empty":       {0x30, 0, 0, 0, 1, 0xFF, 0xFF, 0},
-		"BUNDLE count 2, 13 bytes":        {0x30, 0, 0, 0, 1, 0, 2, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0},
-		"BUNDLE payload_len unterminated": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0x80},
-		"BUNDLE payload_len 0 in 2 bytes": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0x80, 0x00},
-		"BUNDLE payload_len 1 in 2 bytes": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0x81, 0x00, 'x'},
-		"BUNDLE payload_len 2^63":         {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01},
-		"BUNDLE payload_len over 64 bits": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02},
+		"BUNDLE count 2, 11 bytes":        {0x30, 0, 0, 0, 1, 0, 2, 1, 1, 't', 0x00, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0},
+		"BUNDLE payload_len unterminated": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 0x00, 0, 0, 0, 1, 0x80},
+		"BUNDLE payload_len 0 in 2 bytes": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 0x00, 0, 0, 0, 1, 0x80, 0x00},
+		"BUNDLE payload_len 1 in 2 bytes": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 0x00, 0, 0, 0, 1, 0x81, 0x00, 'x'},
+		"BUNDLE payload_len 2^63":         {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 0x00, 0, 0, 0, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01},
+		"BUNDLE payload_len over 64 bits": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 0x00, 0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02},
 	}
 	for _, testCase := range eventCases {
 		shortestValid := len(testCase.encoded)
@@ -237,17 +239,17 @@ func TestDataEncodeLimits(t *testing.T) {
 
 func TestBundleEncodeLimits(t *testing.T) {
 	var distinctTopics []Data
-	for index := range 256 {
+	for index := range 129 {
 		distinctTopics = append(distinctTopics, Data{QoS: G1, Topic: fmt.Sprintf("t/%d", index)})
 	}
-	if _, err := (Bundle{Items: distinctTopics[:255]}).Encode(); err != nil {
-		t.Errorf("255 distinct topics: unexpected error %v", err)
+	if _, err := (Bundle{Items: distinctTopics[:128]}).Encode(); err != nil {
+		t.Errorf("128 distinct topics: unexpected error %v", err)
 	}
 
 	invalidBundles := map[string]Bundle{
 		"record qos left at zero": {Items: []Data{{Topic: "a/b/c"}}},
 		"256-byte topic":          {Items: []Data{{QoS: G1, Topic: strings.Repeat("a", 256)}}},
-		"256 distinct topics":     {Items: distinctTopics},
+		"129 distinct topics":     {Items: distinctTopics},
 	}
 	for name, bundle := range invalidBundles {
 		t.Run(name, func(t *testing.T) {
@@ -255,6 +257,26 @@ func TestBundleEncodeLimits(t *testing.T) {
 				t.Errorf("Encode = %d bytes, want an error", len(encoded))
 			}
 		})
+	}
+}
+
+// TestBundleFitStopsAt128Topics: with 2-byte topics and empty payloads 129 records would fit in MaxBundleLength (8 + 129*9 bytes), so the topic limit must stop BundleFit.
+func TestBundleFitStopsAt128Topics(t *testing.T) {
+	var queue []Data
+	for index := range 200 {
+		queue = append(queue, Data{QoS: G2, MsgID: uint32(index), Topic: string([]byte{byte('a' + index/26), byte('a' + index%26)})})
+	}
+	if fitting := 1 + BundleFit(queue[0], queue[1:]); fitting != 128 {
+		t.Fatalf("BundleFit lets %d distinct topics in, want 128", fitting)
+	}
+	if _, err := (Bundle{Items: queue[:128]}).Encode(); err != nil {
+		t.Fatalf("128 distinct topics: %v", err)
+	}
+
+	// a topic already in the table still fits after the 128th
+	queue[128].Topic = queue[0].Topic
+	if fitting := 1 + BundleFit(queue[0], queue[1:]); fitting != 129 {
+		t.Fatalf("BundleFit lets %d records in, want 129: the 129th reuses topic 0", fitting)
 	}
 }
 

@@ -17,7 +17,13 @@ const (
 	dataHeaderLength        = 10
 	ackLength               = 6
 	bundleHeaderLength      = 8 // type(1) seq(4) count(2) topic_count(1)
-	bundleRecordFixedLength = 6 // qos(1) msg_id(4) topic_index(1), then payload_len (varint, 1-3 bytes)
+	bundleRecordFixedLength = 5 // qos_topic(1) msg_id(4), then payload_len (varint, 1-3 bytes)
+
+	// recordQoSBit is the qos in a BUNDLE record's qos_topic byte (set = G2); the other 7 bits are the topic index.
+	recordQoSBit = 0x80
+
+	// maxBundleTopics is how many topics a 7-bit topic index can refer to.
+	maxBundleTopics = 128
 
 	// MaxBundleLength keeps a BUNDLE well under the 1472 bytes of UDP payload a 1500-byte MTU allows, so it is never fragmented.
 	MaxBundleLength = 1350
@@ -55,12 +61,16 @@ type Bundle struct {
 	Items []Data
 }
 
-// BundleFit returns how many of next, in order, fit in one BUNDLE after first without passing MaxBundleLength.
+// BundleFit returns how many of next, in order, fit in one BUNDLE after first without passing MaxBundleLength or maxBundleTopics.
 func BundleFit(first Data, next []Data) int {
 	tableTopics := map[string]bool{first.Topic: true}
 	bundleLength := bundleHeaderLength + bundleRecordLength(first, true)
 	for fitting, publication := range next {
 		newTopic := !tableTopics[publication.Topic]
+		// only tiny topics and payloads get here before MaxBundleLength (a new topic costs at least 7 bytes)
+		if newTopic && len(tableTopics) == maxBundleTopics {
+			return fitting
+		}
 		tableTopics[publication.Topic] = true
 		bundleLength += bundleRecordLength(publication, newTopic)
 		if bundleLength > MaxBundleLength {
@@ -127,7 +137,7 @@ func (ack Ack) Encode() []byte {
 	return append(datagram, ack.Received)
 }
 
-// Encode builds the BUNDLE datagram, numbering topics in order of first use; it fails for an invalid QoS, a topic over 255 bytes, over 255 distinct topics or a datagram too big for UDP.
+// Encode builds the BUNDLE datagram, numbering topics in order of first use; it fails for an invalid QoS, a topic over 255 bytes, over 128 distinct topics or a datagram too big for UDP.
 func (bundle Bundle) Encode() ([]byte, error) {
 	if len(bundle.Items) > 65535 {
 		return nil, fmt.Errorf("protocol: BUNDLE has %d items, max 65535", len(bundle.Items))
@@ -149,8 +159,8 @@ func (bundle Bundle) Encode() ([]byte, error) {
 		}
 		datagramLength += bundleRecordLength(item, !known)
 	}
-	if len(topics) > 255 {
-		return nil, fmt.Errorf("protocol: BUNDLE has %d distinct topics, max 255", len(topics))
+	if len(topics) > maxBundleTopics {
+		return nil, fmt.Errorf("protocol: BUNDLE has %d distinct topics, max %d", len(topics), maxBundleTopics)
 	}
 	if datagramLength > maxDatagramLength {
 		return nil, fmt.Errorf("protocol: BUNDLE of %d bytes, max %d", datagramLength, maxDatagramLength)
@@ -167,9 +177,12 @@ func (bundle Bundle) Encode() ([]byte, error) {
 		datagram = append(datagram, topic...)
 	}
 	for _, item := range bundle.Items {
-		datagram = append(datagram, byte(item.QoS))
+		qosTopic := byte(topicIndex[item.Topic])
+		if item.QoS == G2 {
+			qosTopic |= recordQoSBit
+		}
+		datagram = append(datagram, qosTopic)
 		datagram = binary.BigEndian.AppendUint32(datagram, item.MsgID)
-		datagram = append(datagram, byte(topicIndex[item.Topic]))
 		datagram = binary.AppendUvarint(datagram, uint64(len(item.Payload)))
 		datagram = append(datagram, item.Payload...)
 	}
@@ -229,6 +242,9 @@ func decodeBundle(datagram []byte) (Event, error) {
 	seq := binary.BigEndian.Uint32(datagram[1:5])
 	count := int(binary.BigEndian.Uint16(datagram[5:7]))
 	topicCount := int(datagram[7])
+	if topicCount > maxBundleTopics {
+		return nil, malformed("BUNDLE table of %d topics, a record can refer to %d", topicCount, maxBundleTopics)
+	}
 
 	offset := bundleHeaderLength
 	topics := make([]string, 0, topicCount)
@@ -256,12 +272,12 @@ func decodeBundle(datagram []byte) (Event, error) {
 			return nil, malformed("BUNDLE record %d header ends beyond datagram end at offset %d of %d", record, offset, len(datagram))
 		}
 
-		qos := QoS(datagram[offset])
-		if !qos.valid() {
-			return nil, malformed("BUNDLE record %d invalid qos %d", record, qos)
+		qos := G1
+		if datagram[offset]&recordQoSBit != 0 {
+			qos = G2
 		}
+		topicIndex := int(datagram[offset] &^ recordQoSBit)
 		msgID := binary.BigEndian.Uint32(datagram[offset+1 : offset+5])
-		topicIndex := int(datagram[offset+5])
 		if topicIndex >= len(topics) {
 			return nil, malformed("BUNDLE record %d topic index %d, table has %d", record, topicIndex, len(topics))
 		}
