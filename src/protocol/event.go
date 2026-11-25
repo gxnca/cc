@@ -14,10 +14,10 @@ const (
 )
 
 const (
-	dataHeaderLength         = 10
-	ackLength                = 6
-	bundleHeaderLength       = 8 // type(1) seq(4) count(2) topic_count(1)
-	bundleRecordHeaderLength = 8 // qos(1) msg_id(4) topic_index(1) payload_len(2)
+	dataHeaderLength        = 10
+	ackLength               = 6
+	bundleHeaderLength      = 8 // type(1) seq(4) count(2) topic_count(1)
+	bundleRecordFixedLength = 6 // qos(1) msg_id(4) topic_index(1), then payload_len (varint, 1-3 bytes)
 
 	// MaxBundleLength keeps a BUNDLE well under the 1472 bytes of UDP payload a 1500-byte MTU allows, so it is never fragmented.
 	MaxBundleLength = 1350
@@ -72,11 +72,21 @@ func BundleFit(first Data, next []Data) int {
 
 // bundleRecordLength is what a record adds to a BUNDLE: its own bytes, plus its topic's table entry when the topic is new to the bundle.
 func bundleRecordLength(data Data, newTopic bool) int {
-	recordLength := bundleRecordHeaderLength + len(data.Payload)
+	recordLength := bundleRecordFixedLength + varintLength(uint64(len(data.Payload))) + len(data.Payload)
 	if newTopic {
 		recordLength += 1 + len(data.Topic)
 	}
 	return recordLength
+}
+
+// varintLength is how many bytes binary.AppendUvarint writes for value: 7 bits per byte.
+func varintLength(value uint64) int {
+	length := 1
+	for value >= 0x80 {
+		value >>= 7
+		length++
+	}
+	return length
 }
 
 func (Data) isEvent()   {}
@@ -132,9 +142,6 @@ func (bundle Bundle) Encode() ([]byte, error) {
 		if len(item.Topic) > 255 {
 			return nil, fmt.Errorf("protocol: BUNDLE item topic length %d, max 255", len(item.Topic))
 		}
-		if len(item.Payload) > 65535 {
-			return nil, fmt.Errorf("protocol: BUNDLE item payload length %d, max 65535", len(item.Payload))
-		}
 		_, known := topicIndex[item.Topic]
 		if !known {
 			topicIndex[item.Topic] = len(topics)
@@ -163,7 +170,7 @@ func (bundle Bundle) Encode() ([]byte, error) {
 		datagram = append(datagram, byte(item.QoS))
 		datagram = binary.BigEndian.AppendUint32(datagram, item.MsgID)
 		datagram = append(datagram, byte(topicIndex[item.Topic]))
-		datagram = binary.BigEndian.AppendUint16(datagram, uint16(len(item.Payload)))
+		datagram = binary.AppendUvarint(datagram, uint64(len(item.Payload)))
 		datagram = append(datagram, item.Payload...)
 	}
 
@@ -238,13 +245,14 @@ func decodeBundle(datagram []byte) (Event, error) {
 	}
 
 	// count comes from the datagram: check it against the bytes left before sizing a slice by it
-	if maxRecords := (len(datagram) - offset) / bundleRecordHeaderLength; count > maxRecords {
+	const minRecordLength = bundleRecordFixedLength + 1
+	if maxRecords := (len(datagram) - offset) / minRecordLength; count > maxRecords {
 		return nil, malformed("BUNDLE claims %d records, its %d bytes after the topic table hold at most %d", count, len(datagram)-offset, maxRecords)
 	}
 
 	items := make([]Data, 0, count)
 	for record := range count {
-		if offset+bundleRecordHeaderLength > len(datagram) {
+		if offset+minRecordLength > len(datagram) {
 			return nil, malformed("BUNDLE record %d header ends beyond datagram end at offset %d of %d", record, offset, len(datagram))
 		}
 
@@ -257,14 +265,24 @@ func decodeBundle(datagram []byte) (Event, error) {
 		if topicIndex >= len(topics) {
 			return nil, malformed("BUNDLE record %d topic index %d, table has %d", record, topicIndex, len(topics))
 		}
-		payloadLen := int(binary.BigEndian.Uint16(datagram[offset+6 : offset+8]))
-		offset += bundleRecordHeaderLength
+		offset += bundleRecordFixedLength
 
-		if offset+payloadLen > len(datagram) {
-			return nil, malformed("BUNDLE record %d payload ends at %d of %d", record, offset+payloadLen, len(datagram))
+		payloadLen, varintBytes := binary.Uvarint(datagram[offset:])
+		if varintBytes <= 0 {
+			return nil, malformed("BUNDLE record %d payload_len unterminated or over 64 bits", record)
 		}
-		payload := bytes.Clone(datagram[offset : offset+payloadLen])
-		offset += payloadLen
+		// one encoding per length, so a decoded BUNDLE encodes back to the same bytes
+		if varintBytes != varintLength(payloadLen) {
+			return nil, malformed("BUNDLE record %d payload_len %d in %d bytes, needs %d", record, payloadLen, varintBytes, varintLength(payloadLen))
+		}
+		offset += varintBytes
+
+		// compared as uint64: a 64-bit payload_len converted to int could go negative and pass the check
+		if payloadLen > uint64(len(datagram)-offset) {
+			return nil, malformed("BUNDLE record %d payload of %d bytes, %d left", record, payloadLen, len(datagram)-offset)
+		}
+		payload := bytes.Clone(datagram[offset : offset+int(payloadLen)])
+		offset += int(payloadLen)
 
 		items = append(items, Data{
 			QoS:     qos,

@@ -29,8 +29,8 @@ var eventCases = []struct {
 	}}, slices.Concat(
 		[]byte{0x30, 0, 0, 0, 4, 0, 2, 2},
 		[]byte{5}, []byte("a/b/c"), []byte{5}, []byte("x/y/z"),
-		[]byte{1, 0, 0, 0, 8, 0, 0, 1}, []byte("1"),
-		[]byte{2, 0, 0, 0, 9, 1, 0, 0},
+		[]byte{1, 0, 0, 0, 8, 0, 1}, []byte("1"),
+		[]byte{2, 0, 0, 0, 9, 1, 0},
 	)},
 	{"BUNDLE topic reused after another", Bundle{Seq: 5, Items: []Data{
 		{QoS: G1, Seq: 5, MsgID: 1, Topic: "a/b/c", Payload: []byte("1")},
@@ -39,9 +39,19 @@ var eventCases = []struct {
 	}}, slices.Concat(
 		[]byte{0x30, 0, 0, 0, 5, 0, 3, 2},
 		[]byte{5}, []byte("a/b/c"), []byte{5}, []byte("x/y/z"),
-		[]byte{1, 0, 0, 0, 1, 0, 0, 1}, []byte("1"),
-		[]byte{2, 0, 0, 0, 2, 1, 0, 1}, []byte("2"),
-		[]byte{1, 0, 0, 0, 3, 0, 0, 1}, []byte("3"),
+		[]byte{1, 0, 0, 0, 1, 0, 1}, []byte("1"),
+		[]byte{2, 0, 0, 0, 2, 1, 1}, []byte("2"),
+		[]byte{1, 0, 0, 0, 3, 0, 1}, []byte("3"),
+	)},
+	// 127 is the largest payload_len in one varint byte; 128 = 0b1_0000000 takes two, low 7 bits first with the continuation bit set
+	{"BUNDLE payload_len 127 and 128", Bundle{Seq: 6, Items: []Data{
+		{QoS: G1, Seq: 6, MsgID: 1, Topic: "a/b/c", Payload: bytes.Repeat([]byte("x"), 127)},
+		{QoS: G1, Seq: 6, MsgID: 2, Topic: "a/b/c", Payload: bytes.Repeat([]byte("y"), 128)},
+	}}, slices.Concat(
+		[]byte{0x30, 0, 0, 0, 6, 0, 2, 1},
+		[]byte{5}, []byte("a/b/c"),
+		[]byte{1, 0, 0, 0, 1, 0, 0x7F}, bytes.Repeat([]byte("x"), 127),
+		[]byte{1, 0, 0, 0, 2, 0, 0x80, 0x01}, bytes.Repeat([]byte("y"), 128),
 	)},
 }
 
@@ -128,16 +138,21 @@ func TestEventDecodeMalformed(t *testing.T) {
 		return changed
 	}
 	malformedDatagrams := map[string][]byte{
-		"unknown type 0":            {0x00},
-		"unknown type 4, ACK-sized": {0x40, 0, 0, 0, 3, 0},
-		"highest type 15":           {0xF0, 0, 0, 0, 3},
-		"topic_len past the end":    withByte(9, 28),
-		"topic_len claims 255":      {0x10, 0, 0, 0, 1, 0, 0, 0, 1, 0xFF},
-		"BUNDLE record qos 0":       {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 0, 0, 0, 0, 1, 0, 0, 0},
-		"BUNDLE topic index 1 of 1": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 1, 0, 0},
-		"BUNDLE record, no table":   {0x30, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0},
-		"BUNDLE count 65535, empty": {0x30, 0, 0, 0, 1, 0xFF, 0xFF, 0},
-		"BUNDLE count 2, 14 bytes":  {0x30, 0, 0, 0, 1, 0, 2, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		"unknown type 0":                  {0x00},
+		"unknown type 4, ACK-sized":       {0x40, 0, 0, 0, 3, 0},
+		"highest type 15":                 {0xF0, 0, 0, 0, 3},
+		"topic_len past the end":          withByte(9, 28),
+		"topic_len claims 255":            {0x10, 0, 0, 0, 1, 0, 0, 0, 1, 0xFF},
+		"BUNDLE record qos 0":             {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 0, 0, 0, 0, 1, 0, 0},
+		"BUNDLE topic index 1 of 1":       {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 1, 0},
+		"BUNDLE record, no table":         {0x30, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0},
+		"BUNDLE count 65535, empty":       {0x30, 0, 0, 0, 1, 0xFF, 0xFF, 0},
+		"BUNDLE count 2, 13 bytes":        {0x30, 0, 0, 0, 1, 0, 2, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+		"BUNDLE payload_len unterminated": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0x80},
+		"BUNDLE payload_len 0 in 2 bytes": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0x80, 0x00},
+		"BUNDLE payload_len 1 in 2 bytes": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0x81, 0x00, 'x'},
+		"BUNDLE payload_len 2^63":         {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01},
+		"BUNDLE payload_len over 64 bits": {0x30, 0, 0, 0, 1, 0, 1, 1, 1, 't', 1, 0, 0, 0, 1, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02},
 	}
 	for _, testCase := range eventCases {
 		shortestValid := len(testCase.encoded)
