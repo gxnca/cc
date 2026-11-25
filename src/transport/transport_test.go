@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -109,7 +110,7 @@ func TestUnackedSilenceStartsAtFirstSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	beforeAck := time.Now()
-	connection.ack(silentPeer, 1)
+	connection.ack(silentPeer, 1, 0)
 	if waiting, silentSince = connection.Unacked(silentPeer); waiting != 1 || silentSince.Before(beforeAck) {
 		t.Fatalf("after an ACK: Unacked = %d, %v, want 1 and a time after %v", waiting, silentSince, beforeAck)
 	}
@@ -217,7 +218,7 @@ func TestWaitForWindow(t *testing.T) {
 		t.Fatalf("full window: wait returned %v, want it to block", err)
 	case <-time.After(30 * time.Millisecond):
 	}
-	connection.ack(silentPeer, 0)
+	connection.ack(silentPeer, 0, 0)
 	if err := <-waitResult; err != nil {
 		t.Fatalf("after ACK: %v", err)
 	}
@@ -268,7 +269,7 @@ func TestWindowDoesNotShrinkAfterRetransmissions(t *testing.T) {
 	requireFullWindowSent("first window")
 	time.Sleep(30 * time.Millisecond)
 	for seq := range uint32(window) {
-		connection.ack(silentPeer, seq)
+		connection.ack(silentPeer, seq, 0)
 	}
 	requireFullWindowSent("after every datagram was retransmitted")
 }
@@ -308,7 +309,10 @@ func TestDial(t *testing.T) {
 	if data != netip.MustParseAddrPort("127.0.0.1:4242") {
 		t.Fatalf("brokerData = %v", data)
 	}
-	if !c.known(data) {
+	c.mu.Lock()
+	added := c.peers[data] != nil
+	c.mu.Unlock()
+	if !added {
 		t.Fatal("Dial did not AddPeer the broker data address")
 	}
 }
@@ -361,7 +365,7 @@ func TestUpdateRTT(t *testing.T) {
 		timer:           time.AfterFunc(time.Hour, func() {}),
 	}
 	connection.mu.Unlock()
-	connection.ack(peerAddress, 1)
+	connection.ack(peerAddress, 1, 0)
 
 	connection.mu.Lock()
 	defer connection.mu.Unlock()
@@ -442,8 +446,8 @@ func TestFastRetransmit(t *testing.T) {
 		}
 	}
 
-	connection.ack(receiverAddress, 0)
-	connection.ack(receiverAddress, 2)
+	connection.ack(receiverAddress, 0, 0)
+	connection.ack(receiverAddress, 2, 0)
 	requireNothingResent("seq 1 resent before lossDelay passed since its send")
 
 	connection.mu.Lock()
@@ -546,5 +550,113 @@ func TestSendBatchDeliversEveryPublicationWithOneACK(t *testing.T) {
 	}
 	if unacked, _ := sender.Unacked(receiverAddr); unacked != 0 {
 		t.Fatalf("unacked = %d, want 0 after bundle ACKed", unacked)
+	}
+}
+
+// TestReceivedBitmap feeds seqs to recordReceived and checks the bitmap of the last one: bit i = seq-1-i was received.
+func TestReceivedBitmap(t *testing.T) {
+	testCases := []struct {
+		name string
+		seqs []uint32
+		want uint8
+	}{
+		{"first seq", []uint32{5}, 0},
+		{"in order", []uint32{0, 1, 2}, 0b11},
+		{"gap", []uint32{0, 2}, 0b10},
+		{"late arrival", []uint32{0, 1, 3, 2}, 0b11},
+		{"duplicate of an old seq", []uint32{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1}, 0b1},
+		{"across wraparound", []uint32{0xFFFFFFFE, 0xFFFFFFFF, 0, 1}, 0b111},
+		{"jump past the history", []uint32{0, 1, 2, 100}, 0},
+		{"older than the history reads as missing", []uint32{1, 2, 3, 4, 5, 6, 7, 8, 70, 9}, 0b11},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			socket, _ := listen(t)
+			connection := New(socket, Config{})
+			defer connection.Close()
+			source := netip.MustParseAddrPort("127.0.0.1:4000")
+			connection.AddPeer(source)
+
+			var received uint8
+			for _, seq := range testCase.seqs {
+				var known bool
+				if received, known = connection.recordReceived(source, seq); !known {
+					t.Fatal("added peer reported unknown")
+				}
+			}
+			if received != testCase.want {
+				t.Fatalf("bitmap = %08b, want %08b", received, testCase.want)
+			}
+		})
+	}
+}
+
+// TestAddPeerForgetsReceivedSeqs: a new session from a known address restarts at seq 0, so the old session's seqs must not be reported.
+func TestAddPeerForgetsReceivedSeqs(t *testing.T) {
+	socket, _ := listen(t)
+	connection := New(socket, Config{})
+	defer connection.Close()
+	source := netip.MustParseAddrPort("127.0.0.1:4000")
+	connection.AddPeer(source)
+	for seq := range uint32(3) {
+		connection.recordReceived(source, seq)
+	}
+
+	connection.AddPeer(source)
+	if received, _ := connection.recordReceived(source, 3); received != 0 {
+		t.Fatalf("bitmap = %08b after AddPeer, want 0: seqs 0..2 came from the old session", received)
+	}
+}
+
+// dropFirstWrite loses the first datagram written, so the receiver's first ACK never arrives.
+type dropFirstWrite struct {
+	net.PacketConn
+	dropped atomic.Bool
+}
+
+func (socket *dropFirstWrite) WriteTo(datagram []byte, address net.Addr) (int, error) {
+	if socket.dropped.CompareAndSwap(false, true) {
+		return len(datagram), nil
+	}
+	return socket.PacketConn.WriteTo(datagram, address)
+}
+
+// TestLostAckCoveredByNextAck loses the ACK of seq 0: the ACK of seq 1 must confirm it through its bitmap, so seq 0 is not resent.
+func TestLostAckCoveredByNextAck(t *testing.T) {
+	senderSocket, senderAddr := listen(t)
+	receiverSocket, receiverAddr := listen(t)
+	sender := New(senderSocket, Config{MaxRetries: UnlimitedRetries})
+	receiver := New(&dropFirstWrite{PacketConn: receiverSocket}, Config{})
+	defer sender.Close()
+	defer receiver.Close()
+	sender.AddPeer(receiverAddr)
+	receiver.AddPeer(senderAddr)
+	sender.mu.Lock()
+	sender.peers[receiverAddr].rto = time.Hour // with no RTT sample lossDelay is 1 ms, so only fast retransmit could resend
+	sender.mu.Unlock()
+
+	delivered := make(chan protocol.Data, 10)
+	go sender.Serve(func(netip.AddrPort, protocol.Data) {})
+	go receiver.Serve(func(_ netip.AddrPort, publication protocol.Data) { delivered <- publication })
+
+	for msgID := range uint32(2) {
+		if err := sender.Send(receiverAddr, protocol.Data{QoS: protocol.G1, MsgID: msgID, Topic: "north/s1/temp"}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-delivered:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("msg_id %d not delivered", msgID)
+		}
+		time.Sleep(5 * time.Millisecond) // past lossDelay, so seq 0 would be fast-retransmitted if still pending
+	}
+
+	select {
+	case publication := <-delivered:
+		t.Fatalf("seq %d resent although the next ACK reported it received", publication.Seq)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if unacked, _ := sender.Unacked(receiverAddr); unacked != 0 {
+		t.Fatalf("unacked = %d, want 0", unacked)
 	}
 }

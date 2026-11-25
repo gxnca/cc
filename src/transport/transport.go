@@ -19,6 +19,9 @@ type Config struct {
 // UnlimitedRetries keeps retransmitting a datagram until its ACK arrives or its peer is removed.
 const UnlimitedRetries = -1
 
+// receivedHistory is how many seqs back from the highest received a peer's recentlySeen remembers.
+const receivedHistory = 64
+
 // window is the fixed number of unacked datagrams per peer; it does not shrink on loss, since loss here is random rather than congestion.
 const window = 8
 
@@ -37,6 +40,11 @@ type peer struct {
 	pending map[uint32]*pending
 	lastAck time.Time
 	cond    *sync.Cond // wakes goroutines waiting for this specific peer's window
+
+	// seqs received from this peer, for the bitmap in our ACKs
+	hasReceived     bool
+	highestReceived uint32
+	recentlySeen    uint64 // bit j set: received highestReceived-j, for j < receivedHistory
 
 	srtt         time.Duration
 	rttvar       time.Duration
@@ -88,17 +96,21 @@ func (connection *Conn) Close() error {
 	return connection.pc.Close()
 }
 
-// AddPeer accepts DATA/ACK from address. Adding a known peer keeps its state.
+// AddPeer accepts DATA/ACK from address. Adding a known peer keeps its send
+// state but forgets the seqs received from it.
 func (connection *Conn) AddPeer(address netip.AddrPort) {
 	connection.mu.Lock()
 	defer connection.mu.Unlock()
 	address = norm(address)
-	if connection.peers[address] == nil {
-		connection.peers[address] = &peer{
-			pending: map[uint32]*pending{},
-			cond:    sync.NewCond(&connection.mu),
-			rto:     initialRTO,
-		}
+	if known := connection.peers[address]; known != nil {
+		// A new session from the same address numbers from 0 again: an old seq left in the history would ACK one it never got
+		known.hasReceived, known.highestReceived, known.recentlySeen = false, 0, 0
+		return
+	}
+	connection.peers[address] = &peer{
+		pending: map[uint32]*pending{},
+		cond:    sync.NewCond(&connection.mu),
+		rto:     initialRTO,
 	}
 }
 
@@ -230,7 +242,7 @@ func (connection *Conn) Unacked(address netip.AddrPort) (waiting int, silentSinc
 	return len(silentPeer.pending), silentSince
 }
 
-func (connection *Conn) ack(from netip.AddrPort, seq uint32) {
+func (connection *Conn) ack(from netip.AddrPort, seq uint32, received uint8) {
 	connection.mu.Lock()
 	defer connection.mu.Unlock()
 	sender := connection.peers[from]
@@ -238,6 +250,15 @@ func (connection *Conn) ack(from netip.AddrPort, seq uint32) {
 		return
 	}
 	sender.lastAck = time.Now()
+	for bit := range protocol.AckBitmapSeqs {
+		earlierSeq := seq - 1 - uint32(bit)
+		// Its own ACK was lost or is still coming; no RTT sample, since it arrived some time before this ACK left
+		if alsoAcked := sender.pending[earlierSeq]; received&(1<<bit) != 0 && alsoAcked != nil {
+			alsoAcked.timer.Stop()
+			delete(sender.pending, earlierSeq)
+			sender.cond.Signal()
+		}
+	}
 	if acked := sender.pending[seq]; acked != nil {
 		acked.timer.Stop()
 		// Karn: the ACK of a retransmitted datagram is ambiguous, so it gives no sample
@@ -250,16 +271,38 @@ func (connection *Conn) ack(from netip.AddrPort, seq uint32) {
 	connection.checkFastRetransmit(sender, from, seq)
 }
 
-func (connection *Conn) known(address netip.AddrPort) bool {
+// recordReceived notes seq as received from address and returns the bitmap for its ACK; known is false for a peer never added.
+func (connection *Conn) recordReceived(address netip.AddrPort, seq uint32) (received uint8, known bool) {
 	connection.mu.Lock()
 	defer connection.mu.Unlock()
-	return connection.peers[address] != nil
+	source := connection.peers[address]
+	if source == nil {
+		return 0, false
+	}
+	ahead := int32(seq - source.highestReceived)
+	switch {
+	case !source.hasReceived || ahead >= receivedHistory:
+		source.hasReceived, source.highestReceived, source.recentlySeen = true, seq, 1
+	case ahead > 0:
+		source.highestReceived = seq
+		source.recentlySeen = source.recentlySeen<<ahead | 1
+	case ahead > -receivedHistory:
+		source.recentlySeen |= 1 << -ahead
+	}
+	// seqs older than the history read as not received: the sender then waits for their own ACK
+	for bit := range protocol.AckBitmapSeqs {
+		behindHighest := int32(source.highestReceived - (seq - 1 - uint32(bit)))
+		if behindHighest >= 0 && behindHighest < receivedHistory && source.recentlySeen&(1<<behindHighest) != 0 {
+			received |= 1 << bit
+		}
+	}
+	return received, true
 }
 
 // Serve is the read loop; it returns nil when the Conn is closed. Malformed datagrams
 // and datagrams from unknown peers are dropped. Every DATA is ACKed,
-// duplicates included, then passed to deliver. deliver runs on the read loop
-// and must not block.
+// duplicates included, with the bitmap of the 8 seqs before it, then passed
+// to deliver. deliver runs on the read loop and must not block.
 func (connection *Conn) Serve(deliver func(from netip.AddrPort, publication protocol.Data)) error {
 	buffer := make([]byte, 64*1024) // Go silently truncates datagrams bigger than the buffer
 	for {
@@ -281,18 +324,21 @@ func (connection *Conn) Serve(deliver func(from netip.AddrPort, publication prot
 		}
 		switch event := event.(type) {
 		case protocol.Ack:
-			connection.ack(from, event.Seq)
+			connection.ack(from, event.Seq, event.Received)
 		case protocol.Data:
-			if !connection.known(from) {
+			received, known := connection.recordReceived(from, event.Seq)
+			if !known {
 				continue
 			}
-			connection.pc.WriteTo(protocol.Ack{Seq: event.Seq}.Encode(), source) // a lost ACK is retransmitted by the sender
+			// a lost ACK is covered by a later ACK's bitmap, or else the sender retransmits
+			connection.pc.WriteTo(protocol.Ack{Seq: event.Seq, Received: received}.Encode(), source)
 			deliver(from, event)
 		case protocol.Bundle:
-			if !connection.known(from) {
+			received, known := connection.recordReceived(from, event.Seq)
+			if !known {
 				continue
 			}
-			connection.pc.WriteTo(protocol.Ack{Seq: event.Seq}.Encode(), source)
+			connection.pc.WriteTo(protocol.Ack{Seq: event.Seq, Received: received}.Encode(), source)
 			for _, publication := range event.Items {
 				deliver(from, publication)
 			}

@@ -29,16 +29,17 @@
 // # EventCast
 //
 //	1 DATA    type(1) seq(4) msg_id(4) topic_len(1) topic payload
-//	2 ACK     type(1) seq(4)
+//	2 ACK     type(1) seq(4) received(1)
 //	3 BUNDLE  type(1) seq(4) count(2) topic_count(1),
 //	          then topic_count topics of topic_len(1) topic,
 //	          then count records of qos(1) msg_id(4) topic_index(1) payload_len(2) payload
 //
-// The DATA payload is the rest of the datagram. A BUNDLE has one seq and one
+// The DATA payload is the rest of the datagram. Bit i of an ACK's received
+// byte is set when the receiver also has seq-1-i. A BUNDLE has one seq and one
 // ACK for all its records; its type byte has no flags, each record carries its
 // own qos. Each topic is written once, numbered from 0 in order of first use,
 // and a record's topic_index picks one. DecodeEvent returns ErrMalformed for a
-// datagram shorter than its header, an unknown type, an ACK that is not 5
+// datagram shorter than its header, an unknown type, an ACK that is not 6
 // bytes, a topic or payload past the end, a BUNDLE count larger than its bytes
 // can hold (8 per record at least), a record with an invalid qos or a
 // topic_index outside the table, or bytes left after the last record.

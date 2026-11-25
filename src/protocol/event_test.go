@@ -21,8 +21,8 @@ var eventCases = []struct {
 		append(append([]byte{0x11, 0, 0, 0, 3, 0, 0, 0, 7, 23}, "north/station7/humidity"...), "42.5"...)},
 	{"DATA G1 empty payload highest seq", Data{QoS: G1, Seq: 0xFFFFFFFF, MsgID: 1, Topic: "a/b/c", Payload: []byte{}},
 		append([]byte{0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 1, 5}, "a/b/c"...)},
-	{"ACK", Ack{Seq: 3}, []byte{0x20, 0, 0, 0, 3}},
-	{"ACK highest seq", Ack{Seq: 0xFFFFFFFF}, []byte{0x20, 0xFF, 0xFF, 0xFF, 0xFF}},
+	{"ACK", Ack{Seq: 3}, []byte{0x20, 0, 0, 0, 3, 0}},
+	{"ACK highest seq, also has seq-1 and seq-8", Ack{Seq: 0xFFFFFFFF, Received: 0b1000_0001}, []byte{0x20, 0xFF, 0xFF, 0xFF, 0xFF, 0x81}},
 	{"BUNDLE G1 and G2", Bundle{Seq: 4, Items: []Data{
 		{QoS: G1, Seq: 4, MsgID: 8, Topic: "a/b/c", Payload: []byte("1")},
 		{QoS: G2, Seq: 4, MsgID: 9, Topic: "x/y/z", Payload: []byte{}},
@@ -129,7 +129,7 @@ func TestEventDecodeMalformed(t *testing.T) {
 	}
 	malformedDatagrams := map[string][]byte{
 		"unknown type 0":            {0x00},
-		"unknown type 4, ACK-sized": {0x40, 0, 0, 0, 3},
+		"unknown type 4, ACK-sized": {0x40, 0, 0, 0, 3, 0},
 		"highest type 15":           {0xF0, 0, 0, 0, 3},
 		"topic_len past the end":    withByte(9, 28),
 		"topic_len claims 255":      {0x10, 0, 0, 0, 1, 0, 0, 0, 1, 0xFF},

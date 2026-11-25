@@ -15,7 +15,7 @@ const (
 
 const (
 	dataHeaderLength         = 10
-	ackLength                = 5
+	ackLength                = 6
 	bundleHeaderLength       = 8 // type(1) seq(4) count(2) topic_count(1)
 	bundleRecordHeaderLength = 8 // qos(1) msg_id(4) topic_index(1) payload_len(2)
 
@@ -40,9 +40,13 @@ type Data struct {
 	Payload []byte
 }
 
-// Ack confirms the Data with the same Seq.
+// AckBitmapSeqs is how many seqs before an ACK's Seq its Received bitmap reports.
+const AckBitmapSeqs = 8
+
+// Ack confirms the Data or Bundle with the same Seq; bit i of Received is set when the receiver also has Seq-1-i, so a lost ACK is covered by a later one.
 type Ack struct {
-	Seq uint32
+	Seq      uint32
+	Received uint8
 }
 
 // Bundle carries several publications in one datagram, with one Seq for all of them; each topic goes once in a table and records refer to it by index.
@@ -104,12 +108,13 @@ func (data Data) Encode() ([]byte, error) {
 	return append(datagram, data.Payload...), nil
 }
 
-// Encode builds the 5-byte ACK datagram.
+// Encode builds the 6-byte ACK datagram.
 func (ack Ack) Encode() []byte {
 	datagram := make([]byte, 0, ackLength)
 	datagram = append(datagram, packTypeByte(typeAck, noRole, noQoS))
+	datagram = binary.BigEndian.AppendUint32(datagram, ack.Seq)
 
-	return binary.BigEndian.AppendUint32(datagram, ack.Seq)
+	return append(datagram, ack.Received)
 }
 
 // Encode builds the BUNDLE datagram, numbering topics in order of first use; it fails for an invalid QoS, a topic over 255 bytes, over 255 distinct topics or a datagram too big for UDP.
@@ -180,7 +185,7 @@ func DecodeEvent(datagram []byte) (Event, error) {
 			return nil, malformed("ACK of %d bytes, want %d", len(datagram), ackLength)
 		}
 
-		return Ack{Seq: binary.BigEndian.Uint32(datagram[1:5])}, nil
+		return Ack{Seq: binary.BigEndian.Uint32(datagram[1:5]), Received: datagram[5]}, nil
 	case typeBundle:
 		return decodeBundle(datagram)
 	default:
