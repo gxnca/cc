@@ -23,11 +23,10 @@ func listen(t *testing.T) (net.PacketConn, netip.AddrPort) {
 }
 
 func TestSendServeLossy(t *testing.T) {
-	config := Config{MaxRetries: 100}
 	senderSocket, senderAddress := listen(t)
 	receiverSocket, receiverAddress := listen(t)
-	sender := New(&lossySocket{PacketConn: senderSocket, drop: 0.2, duplicate: 0.1, reorder: 0.1, random: rand.New(rand.NewPCG(1, 2))}, config)
-	receiver := New(&lossySocket{PacketConn: receiverSocket, drop: 0.2, duplicate: 0.1, reorder: 0.1, random: rand.New(rand.NewPCG(3, 4))}, config)
+	sender := New(&lossySocket{PacketConn: senderSocket, drop: 0.2, duplicate: 0.1, reorder: 0.1, random: rand.New(rand.NewPCG(1, 2))})
+	receiver := New(&lossySocket{PacketConn: receiverSocket, drop: 0.2, duplicate: 0.1, reorder: 0.1, random: rand.New(rand.NewPCG(3, 4))})
 	sender.AddPeer(receiverAddress)
 	receiver.AddPeer(senderAddress)
 
@@ -81,7 +80,7 @@ func TestUnackedSilenceStartsAtFirstSend(t *testing.T) {
 	socket, _ := listen(t)
 	silentPeerSocket, silentPeer := listen(t)
 	defer silentPeerSocket.Close()
-	connection := New(socket, Config{MaxRetries: 1000})
+	connection := New(socket)
 	defer connection.Close()
 	connection.AddPeer(silentPeer)
 
@@ -116,12 +115,12 @@ func TestUnackedSilenceStartsAtFirstSend(t *testing.T) {
 	}
 }
 
-// TestUnlimitedRetriesLastUntilPeerRemoved proves a silent peer keeps being retried, and only RemovePeer stops it.
-func TestUnlimitedRetriesLastUntilPeerRemoved(t *testing.T) {
+// TestRetriesLastUntilPeerRemoved proves a silent peer keeps being retried, and only RemovePeer stops it.
+func TestRetriesLastUntilPeerRemoved(t *testing.T) {
 	socket, _ := listen(t)
 	silentPeerSocket, silentPeer := listen(t)
 	defer silentPeerSocket.Close()
-	connection := New(socket, Config{MaxRetries: UnlimitedRetries})
+	connection := New(socket)
 	defer connection.Close()
 	connection.AddPeer(silentPeer)
 	connection.peers[silentPeer].rto = 5 * time.Millisecond
@@ -173,7 +172,7 @@ func TestSendSurvivesFailedWrite(t *testing.T) {
 	socket, _ := listen(t)
 	receiverSocket, receiver := listen(t)
 	defer receiverSocket.Close()
-	connection := New(&failingWrites{PacketConn: socket, failuresLeft: 1}, Config{MaxRetries: 100})
+	connection := New(&failingWrites{PacketConn: socket, failuresLeft: 1})
 	defer connection.Close()
 	connection.AddPeer(receiver)
 	connection.peers[receiver].rto = 5 * time.Millisecond
@@ -194,7 +193,7 @@ func TestWaitForWindow(t *testing.T) {
 	socket, _ := listen(t)
 	silentPeerSocket, silentPeer := listen(t)
 	defer silentPeerSocket.Close()
-	connection := New(socket, Config{MaxRetries: 3})
+	connection := New(socket)
 	defer connection.Close()
 	connection.AddPeer(silentPeer)
 	connection.peers[silentPeer].rto = time.Second
@@ -238,7 +237,7 @@ func TestWindowDoesNotShrinkAfterRetransmissions(t *testing.T) {
 	socket, _ := listen(t)
 	silentPeerSocket, silentPeer := listen(t)
 	defer silentPeerSocket.Close()
-	connection := New(socket, Config{MaxRetries: UnlimitedRetries})
+	connection := New(socket)
 	defer connection.Close()
 	connection.AddPeer(silentPeer)
 	connection.peers[silentPeer].rto = 5 * time.Millisecond
@@ -294,7 +293,7 @@ func TestDial(t *testing.T) {
 	}()
 
 	pc, _ := listen(t)
-	c := New(pc, Config{})
+	c := New(pc)
 	defer c.Close()
 	ctrl, data, err := Dial(ln.Addr().String(), protocol.RoleSubscriber, "sub1", c)
 	if err != nil {
@@ -319,7 +318,7 @@ func TestDial(t *testing.T) {
 
 func TestUpdateRTT(t *testing.T) {
 	socket, _ := listen(t)
-	connection := New(socket, Config{MaxRetries: 3})
+	connection := New(socket)
 	defer connection.Close()
 	peerAddress := netip.MustParseAddrPort("127.0.0.1:9999")
 	connection.AddPeer(peerAddress)
@@ -378,7 +377,7 @@ func TestTimeoutDoublesIntervalUpToMaxRTO(t *testing.T) {
 	socket, _ := listen(t)
 	silentPeerSocket, silentPeer := listen(t)
 	defer silentPeerSocket.Close()
-	connection := New(socket, Config{MaxRetries: UnlimitedRetries})
+	connection := New(socket)
 	defer connection.Close()
 	connection.AddPeer(silentPeer)
 	destination := connection.peers[silentPeer]
@@ -418,7 +417,7 @@ func TestFastRetransmit(t *testing.T) {
 	senderSocket, _ := listen(t)
 	receiverSocket, receiverAddress := listen(t)
 	defer receiverSocket.Close()
-	connection := New(senderSocket, Config{MaxRetries: 3})
+	connection := New(senderSocket)
 	defer connection.Close()
 	connection.AddPeer(receiverAddress)
 	destination := connection.peers[receiverAddress]
@@ -486,8 +485,8 @@ func TestSendBatchDeliversEveryPublicationWithOneACK(t *testing.T) {
 	defer senderSocket.Close()
 	defer receiverSocket.Close()
 
-	sender := New(senderSocket, Config{MaxRetries: 3})
-	receiver := New(receiverSocket, Config{MaxRetries: 3})
+	sender := New(senderSocket)
+	receiver := New(receiverSocket)
 	defer sender.Close()
 	defer receiver.Close()
 
@@ -572,7 +571,7 @@ func TestReceivedBitmap(t *testing.T) {
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			socket, _ := listen(t)
-			connection := New(socket, Config{})
+			connection := New(socket)
 			defer connection.Close()
 			source := netip.MustParseAddrPort("127.0.0.1:4000")
 			connection.AddPeer(source)
@@ -594,7 +593,7 @@ func TestReceivedBitmap(t *testing.T) {
 // TestAddPeerForgetsReceivedSeqs: a new session from a known address restarts at seq 0, so the old session's seqs must not be reported.
 func TestAddPeerForgetsReceivedSeqs(t *testing.T) {
 	socket, _ := listen(t)
-	connection := New(socket, Config{})
+	connection := New(socket)
 	defer connection.Close()
 	source := netip.MustParseAddrPort("127.0.0.1:4000")
 	connection.AddPeer(source)
@@ -625,8 +624,8 @@ func (socket *dropFirstWrite) WriteTo(datagram []byte, address net.Addr) (int, e
 func TestLostAckCoveredByNextAck(t *testing.T) {
 	senderSocket, senderAddr := listen(t)
 	receiverSocket, receiverAddr := listen(t)
-	sender := New(senderSocket, Config{MaxRetries: UnlimitedRetries})
-	receiver := New(&dropFirstWrite{PacketConn: receiverSocket}, Config{})
+	sender := New(senderSocket)
+	receiver := New(&dropFirstWrite{PacketConn: receiverSocket})
 	defer sender.Close()
 	defer receiver.Close()
 	sender.AddPeer(receiverAddr)

@@ -63,9 +63,7 @@ func Run(id, configPath string) error {
 		return fmt.Errorf("broker %s listen udp %s: %w", id, udpAddr, err)
 	}
 
-	connection := transport.New(udpConn, transport.Config{
-		MaxRetries: transport.UnlimitedRetries,
-	})
+	connection := transport.New(udpConn)
 	broker.transport = connection
 
 	serveFailure := make(chan error, 1)

@@ -11,14 +11,6 @@ import (
 	"cc/protocol"
 )
 
-// Config sets the reliability parameters of a Conn.
-type Config struct {
-	MaxRetries int // retransmissions before giving up on a datagram, or UnlimitedRetries
-}
-
-// UnlimitedRetries keeps retransmitting a datagram until its ACK arrives or its peer is removed.
-const UnlimitedRetries = -1
-
 // receivedHistory is how many seqs back from the highest received a peer's recentlySeen remembers.
 const receivedHistory = 64
 
@@ -27,8 +19,7 @@ const window = 8
 
 // Conn wraps the one UDP socket of a process.
 type Conn struct {
-	pc  net.PacketConn
-	cfg Config
+	pc net.PacketConn
 
 	mu     sync.Mutex
 	peers  map[netip.AddrPort]*peer
@@ -75,8 +66,8 @@ func norm(address netip.AddrPort) netip.AddrPort {
 }
 
 // New takes over pc, the process's UDP socket; taking a PacketConn lets tests inject loss.
-func New(pc net.PacketConn, cfg Config) *Conn {
-	return &Conn{pc: pc, cfg: cfg, peers: map[netip.AddrPort]*peer{}}
+func New(pc net.PacketConn) *Conn {
+	return &Conn{pc: pc, peers: map[netip.AddrPort]*peer{}}
 }
 
 // LocalPort returns the UDP port announced in HELLO.
@@ -154,9 +145,8 @@ func (connection *Conn) WaitForWindow(address netip.AddrPort) error {
 
 // Send sets publication.Seq to the next seq for to, blocks while to already has window
 // unacked datagrams, sends and returns. The datagram is resent with the same
-// seq, waiting the peer's RTO and then double each time, until its ACK arrives, its peer is removed or MaxRetries
-// retransmissions time out; then it is dropped from pending (it no longer
-// counts in Unacked). A failed write is retried the same way, so it is not an error.
+// seq, waiting the peer's RTO and then double each time, until its ACK arrives
+// or its peer is removed. A failed write is retried the same way, so it is not an error.
 func (connection *Conn) Send(to netip.AddrPort, publication protocol.Data) error {
 	return connection.send(to, func(seq uint32) ([]byte, error) {
 		publication.Seq = seq
@@ -209,11 +199,6 @@ func (connection *Conn) timeout(to netip.AddrPort, destination *peer, seq uint32
 		return
 	}
 	waitingDatagram.retransmissions++
-	if connection.cfg.MaxRetries != UnlimitedRetries && waitingDatagram.retransmissions > connection.cfg.MaxRetries {
-		delete(destination.pending, seq)
-		destination.cond.Signal()
-		return
-	}
 	waitingDatagram.lastSent = time.Now()
 	connection.pc.WriteTo(waitingDatagram.encoded, net.UDPAddrFromAddrPort(to)) // on error the next timeout retries
 	waitingDatagram.interval = min(2*waitingDatagram.interval, maxRTO)

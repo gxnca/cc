@@ -147,10 +147,8 @@ func Run(id, configPath string) error {
 		return err
 	}
 
-	// Retransmissions run autonomously until ACK arrives or drain deadline passes
-	connection := transport.New(socket, transport.Config{
-		MaxRetries: transport.UnlimitedRetries,
-	})
+	// Retransmissions go on until each ACK arrives; closing at the end of drain stops them
+	connection := transport.New(socket)
 	defer connection.Close()
 
 	serveFailure := make(chan error, 1)

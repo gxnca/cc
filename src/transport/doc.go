@@ -16,9 +16,9 @@
 // A datagram is resent with the same seq when its timer expires: first after
 // the peer's RTO (from measured RTTs), then doubling up to 1 s. It is also
 // resent early once a later datagram is ACKed and it has waited a bit longer
-// than the RTT. After MaxRetries retransmissions it is dropped and no longer
-// counts in Unacked. With UnlimitedRetries it is resent until its peer is
-// removed.
+// than the RTT. There is no retry limit: a datagram is resent until its ACK
+// arrives or its peer is removed (the broker evicts a silent subscriber; the
+// publisher closes its Conn at the end of drain).
 //
 // Serve accepts datagrams only from peers added with AddPeer, drops malformed
 // ones, and ACKs every DATA and BUNDLE, duplicates included, before passing
