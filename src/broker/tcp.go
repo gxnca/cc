@@ -167,10 +167,9 @@ func (broker *Broker) servePeerSession(conn net.Conn, id string, addr netip.Addr
 	broker.mu.Lock()
 	existing := broker.peers[peerKey]
 	if existing != nil {
-		// Tie-breaking for simultaneous connect: connection initiated by lower AddrPort wins.
-		// If outgoing and local > peer, we shouldn't have initiated; reject this outgoing connection.
-		// If incoming and peer > local, the peer shouldn't have initiated; reject this incoming connection.
-		if (isOutgoing && localVsPeer > 0) || (!isOutgoing && localVsPeer < 0) {
+		// Dialed by opposite sides, the lower address's dial wins; by the same side, the newest wins, since a broker dials only while it has no session with that neighbour
+		dialedByLoser := (isOutgoing && localVsPeer > 0) || (!isOutgoing && localVsPeer < 0)
+		if existing.dialedByUs != isOutgoing && dialedByLoser {
 			broker.mu.Unlock()
 			return
 		}
@@ -178,6 +177,7 @@ func (broker *Broker) servePeerSession(conn net.Conn, id string, addr netip.Addr
 	}
 
 	peer := NewPeerSession(id, conn, addr)
+	peer.dialedByUs = isOutgoing
 	broker.peers[peerKey] = peer
 	broker.transport.AddPeer(addr)
 	broker.mu.Unlock()

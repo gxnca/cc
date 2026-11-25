@@ -2,6 +2,7 @@ package broker
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -756,4 +757,93 @@ func (client *testClient) unsubscribe(t *testing.T, filter string) {
 	if err := protocol.WriteFrame(client.control, protocol.Unsubscribe{Filter: filter}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestFederation_RedialReplacesStaleSession verifies that when a link drops without the accepting broker noticing, the dialer's next session replaces the stale one instead of being refused.
+func TestFederation_RedialReplacesStaleSession(t *testing.T) {
+	brokerX, addrX, _ := startTestBroker(t, "x", nil)
+	defer brokerX.Close()
+	brokerY, addrY, _ := startTestBroker(t, "y", nil)
+	defer brokerY.Close()
+	dialer, acceptor, acceptorAddr := brokerX, brokerY, addrY
+	if brokerX.cfg.DataPort < brokerY.cfg.DataPort {
+		dialer, acceptor, acceptorAddr = brokerY, brokerX, addrX
+	}
+
+	proxy := startTestTCPProxy(t, acceptorAddr)
+	go dialer.connectPeer(proxy.listener.Addr().String())
+	waitForPeers(t, acceptor, 1, 2*time.Second)
+	waitForPeers(t, dialer, 1, 2*time.Second)
+
+	proxy.cutDialerSide()
+	acceptorControl := fmt.Sprintf("127.0.0.1:%d", acceptor.cfg.ControlPort)
+	subscriber := startTestClient(t, acceptorControl, protocol.RoleSubscriber, "sub1")
+	subscriber.subscribe(t, "north/*", protocol.G2)
+	waitUntil(t, func() bool { return forwardsToPeer(dialer, "north/temp") })
+
+	dialerControl := fmt.Sprintf("127.0.0.1:%d", dialer.cfg.ControlPort)
+	publisher := startTestClient(t, dialerControl, protocol.RolePublisher, "pub1")
+	publisher.publish(t, protocol.Data{QoS: protocol.G2, MsgID: 1, Topic: "north/temp", Payload: []byte("x")})
+	subscriber.waitForReceived(t, 1)
+}
+
+// testTCPProxy forwards each connection it accepts to target.
+type testTCPProxy struct {
+	listener net.Listener
+	target   string
+
+	mu          sync.Mutex
+	dialerSides []net.Conn
+	targetSides []net.Conn
+}
+
+// startTestTCPProxy listens on loopback and forwards every accepted connection to target until the test ends.
+func startTestTCPProxy(t *testing.T, target string) *testTCPProxy {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &testTCPProxy{listener: listener, target: target}
+	go proxy.forward()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		proxy.mu.Lock()
+		defer proxy.mu.Unlock()
+		for _, conn := range append(proxy.dialerSides, proxy.targetSides...) {
+			_ = conn.Close()
+		}
+	})
+	return proxy
+}
+
+// forward accepts connections and copies bytes both ways without ever closing the target's side, so a cut stays invisible to the target.
+func (proxy *testTCPProxy) forward() {
+	for {
+		dialerSide, err := proxy.listener.Accept()
+		if err != nil {
+			return
+		}
+		targetSide, err := net.Dial("tcp", proxy.target)
+		if err != nil {
+			_ = dialerSide.Close()
+			continue
+		}
+		proxy.mu.Lock()
+		proxy.dialerSides = append(proxy.dialerSides, dialerSide)
+		proxy.targetSides = append(proxy.targetSides, targetSide)
+		proxy.mu.Unlock()
+		go func() { _, _ = io.Copy(targetSide, dialerSide) }()
+		go func() { _, _ = io.Copy(dialerSide, targetSide) }()
+	}
+}
+
+// cutDialerSide closes the dialer's end of every connection so far and leaves the target's end open and silent, like a link that dropped without the target noticing.
+func (proxy *testTCPProxy) cutDialerSide() {
+	proxy.mu.Lock()
+	defer proxy.mu.Unlock()
+	for _, conn := range proxy.dialerSides {
+		_ = conn.Close()
+	}
+	proxy.dialerSides = nil
 }

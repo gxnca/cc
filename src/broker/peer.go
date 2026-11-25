@@ -15,6 +15,7 @@ type PeerSession struct {
 	dataAddr   netip.AddrPort
 	subSession *SubscriberSession // manages the outbound UDP data queue and presence in Trie
 	announced  map[string]bool    // filters sent to this neighbour in a SUBSCRIBE and not withdrawn since; guarded by Broker.announceMu
+	dialedByUs bool               // this broker dialed the session, rather than the neighbour
 
 	writeMu sync.Mutex // serializes writes on tcpConn
 }
