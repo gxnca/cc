@@ -2,9 +2,11 @@ package broker
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -31,8 +33,8 @@ type Broker struct {
 	subscribers map[string]*SubscriberSession
 	publishers  map[string]*PublisherSession
 	peers       map[string]*PeerSession
-	subCounts   map[string]int
 	mu          sync.RWMutex
+	announceMu  sync.Mutex // serializes updateAnnouncements, so each neighbour gets SUBSCRIBE and UNSUBSCRIBE in the order the subscriptions changed
 	transport   EventTransport
 	tcpListener net.Listener
 	done        chan struct{}
@@ -46,7 +48,6 @@ func NewBroker(cfg common.Config) *Broker {
 		subscribers: make(map[string]*SubscriberSession),
 		publishers:  make(map[string]*PublisherSession),
 		peers:       make(map[string]*PeerSession),
-		subCounts:   make(map[string]int),
 		done:        make(chan struct{}),
 	}
 }
@@ -257,103 +258,73 @@ func (broker *Broker) CheckEvictions() {
 // announcedQoS is the qos of every SUBSCRIBE sent to a neighbour, so the link keeps each publication's own qos and only the subscriber's broker caps it.
 const announcedQoS = protocol.G2
 
-// BroadcastToPeers sends a SubControl message (e.g. SUBSCRIBE, UNSUBSCRIBE) to all connected peers except exceptAddr.
-func (broker *Broker) BroadcastToPeers(msg protocol.Control, exceptAddr netip.AddrPort) {
-	broker.mu.RLock()
-	peers := make([]*PeerSession, 0, len(broker.peers))
-	for _, peer := range broker.peers {
-		if peer.dataAddr != exceptAddr {
-			peers = append(peers, peer)
-		}
-	}
-	broker.mu.RUnlock()
-
-	for _, peer := range peers {
-		_ = peer.SendControl(msg)
-	}
+// Subscribe adds filter to session, a local subscriber or a neighbour, and announces it to every neighbour that now needs it.
+func (broker *Broker) Subscribe(session *SubscriberSession, filter string, qos protocol.QoS) {
+	broker.trie.AddSubscription(session, filter, qos)
+	broker.updateAnnouncements([]string{filter})
 }
 
-// SyncSubscriptionsToPeer sends all currently active subscriptions (local and from other peers) to a newly connected peer.
-func (broker *Broker) SyncSubscriptionsToPeer(peer *PeerSession) {
-	broker.mu.RLock()
-	active := make(map[string]struct{})
+// Unsubscribe removes filter from session and withdraws it from every neighbour that no longer needs it.
+func (broker *Broker) Unsubscribe(session *SubscriberSession, filter string) {
+	broker.trie.RemoveSubscription(session, filter)
+	broker.updateAnnouncements([]string{filter})
+}
 
-	// 1. Local subscriptions (from subCounts and local subscribers)
-	for filter, count := range broker.subCounts {
-		if count > 0 {
-			active[filter] = struct{}{}
-		}
-	}
+// RemoveSubscriptions removes every filter of session when it ends and withdraws them from every neighbour that no longer needs them.
+func (broker *Broker) RemoveSubscriptions(session *SubscriberSession) {
+	broker.updateAnnouncements(broker.trie.RemoveSubscriber(session))
+}
+
+// SyncPeer announces to a new neighbour every filter held by a local subscriber or another neighbour; peer must already be in broker.peers.
+func (broker *Broker) SyncPeer(peer *PeerSession) {
+	broker.mu.RLock()
+	var filters []string
 	for _, subscriber := range broker.subscribers {
-		for _, filter := range subscriber.Filters() {
-			active[filter] = struct{}{}
-		}
+		filters = append(filters, subscriber.Filters()...)
 	}
-
-	// 2. Other peers (Split-Horizon: exclude subscriptions learned from this peer itself!)
 	for _, otherPeer := range broker.peers {
-		if otherPeer.dataAddr != peer.dataAddr {
-			for _, filter := range otherPeer.subSession.Filters() {
-				active[filter] = struct{}{}
-			}
+		if otherPeer != peer {
+			filters = append(filters, otherPeer.subSession.Filters()...)
 		}
 	}
 	broker.mu.RUnlock()
 
-	for filter := range active {
-		_ = peer.SendControl(protocol.Subscribe{Filter: filter, QoS: announcedQoS})
-	}
+	broker.updateAnnouncements(filters)
 }
 
-// AddLocalSubscription adds a subscription from a local subscriber and propagates to peers on the first subscriber.
-func (broker *Broker) AddLocalSubscription(subscriber *SubscriberSession, filter string, qos protocol.QoS) {
-	broker.trie.AddSubscription(subscriber, filter, qos)
-
-	broker.mu.Lock()
-	broker.subCounts[filter]++
-	isFirst := broker.subCounts[filter] == 1
-	broker.mu.Unlock()
-
-	if isFirst {
-		broker.BroadcastToPeers(protocol.Subscribe{Filter: filter, QoS: announcedQoS}, netip.AddrPort{})
-	}
-}
-
-// decrementFilter decreases the active subscriber count for filter and broadcasts UNSUBSCRIBE when it reaches 0.
-func (broker *Broker) decrementFilter(filter string) {
-	broker.mu.Lock()
-	if broker.subCounts[filter] > 0 {
-		broker.subCounts[filter]--
-	}
-	isLast := broker.subCounts[filter] == 0
-	broker.mu.Unlock()
-
-	if isLast {
-		broker.BroadcastToPeers(protocol.Unsubscribe{Filter: filter}, netip.AddrPort{})
-	}
-}
-
-// RemoveLocalSubscription removes a subscription from a local subscriber and propagates UNSUBSCRIBE when the last subscriber leaves.
-func (broker *Broker) RemoveLocalSubscription(subscriber *SubscriberSession, filter string) {
-	broker.trie.RemoveSubscription(subscriber, filter)
-	broker.decrementFilter(filter)
-}
-
-// RemoveLocalSubscriber removes all filters of a local subscriber on session end and notifies peers if filters became empty.
-func (broker *Broker) RemoveLocalSubscriber(subscriber *SubscriberSession) {
-	nodes := subscriber.DrainNodes()
-	if len(nodes) == 0 {
+// updateAnnouncements sends SUBSCRIBE or UNSUBSCRIBE for each of filters to every neighbour whose need for it changed; a neighbour needs a filter while a local subscriber or another neighbour holds it.
+func (broker *Broker) updateAnnouncements(filters []string) {
+	if len(filters) == 0 {
 		return
 	}
 
-	broker.trie.mu.Lock()
-	for _, node := range nodes {
-		delete(node.subs, subscriber)
-	}
-	broker.trie.mu.Unlock()
+	broker.announceMu.Lock()
+	defer broker.announceMu.Unlock()
 
-	for filter := range nodes {
-		broker.decrementFilter(filter)
+	broker.mu.RLock()
+	subscribers := slices.Collect(maps.Values(broker.subscribers))
+	peers := slices.Collect(maps.Values(broker.peers))
+	broker.mu.RUnlock()
+
+	for _, filter := range filters {
+		heldLocally := slices.ContainsFunc(subscribers, func(subscriber *SubscriberSession) bool {
+			return subscriber.HasFilter(filter)
+		})
+		for _, peer := range peers {
+			needed := heldLocally || slices.ContainsFunc(peers, func(otherPeer *PeerSession) bool {
+				return otherPeer != peer && otherPeer.subSession.HasFilter(filter)
+			})
+			if needed == peer.announced[filter] {
+				continue
+			}
+
+			if needed {
+				peer.announced[filter] = true
+				_ = peer.SendControl(protocol.Subscribe{Filter: filter, QoS: announcedQoS})
+			} else {
+				delete(peer.announced, filter)
+				_ = peer.SendControl(protocol.Unsubscribe{Filter: filter})
+			}
+		}
 	}
 }
-

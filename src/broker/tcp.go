@@ -116,7 +116,7 @@ func (broker *Broker) HandleSubscriber(conn net.Conn, id string, addr netip.Addr
 		}
 		broker.mu.Unlock()
 
-		broker.RemoveLocalSubscriber(subscriber)
+		broker.RemoveSubscriptions(subscriber)
 		subscriber.Close()
 	}()
 
@@ -134,9 +134,9 @@ func (broker *Broker) HandleSubscriber(conn net.Conn, id string, addr netip.Addr
 
 		switch message := frame.(type) {
 		case protocol.Subscribe:
-			broker.AddLocalSubscription(subscriber, message.Filter, message.QoS)
+			broker.Subscribe(subscriber, message.Filter, message.QoS)
 		case protocol.Unsubscribe:
-			broker.RemoveLocalSubscription(subscriber, message.Filter)
+			broker.Unsubscribe(subscriber, message.Filter)
 		case protocol.Bye:
 			return
 		}
@@ -189,13 +189,13 @@ func (broker *Broker) servePeerSession(conn net.Conn, id string, addr netip.Addr
 		}
 		broker.mu.Unlock()
 
-		broker.trie.RemoveSubscriber(peer.subSession)
+		broker.RemoveSubscriptions(peer.subSession)
 		peer.Close()
 	}()
 
 	go broker.SubscriberSender(peer.subSession)
 
-	broker.SyncSubscriptionsToPeer(peer)
+	broker.SyncPeer(peer)
 
 	for {
 		frame, err := protocol.ReadFrame(conn)
@@ -205,11 +205,9 @@ func (broker *Broker) servePeerSession(conn net.Conn, id string, addr netip.Addr
 
 		switch message := frame.(type) {
 		case protocol.Subscribe:
-			broker.trie.AddSubscription(peer.subSession, message.Filter, message.QoS)
-			broker.BroadcastToPeers(protocol.Subscribe{Filter: message.Filter, QoS: announcedQoS}, addr)
+			broker.Subscribe(peer.subSession, message.Filter, message.QoS)
 		case protocol.Unsubscribe:
-			broker.trie.RemoveSubscription(peer.subSession, message.Filter)
-			broker.BroadcastToPeers(message, addr)
+			broker.Unsubscribe(peer.subSession, message.Filter)
 		case protocol.Bye:
 			return
 		}

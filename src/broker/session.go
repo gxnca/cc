@@ -189,3 +189,10 @@ func (s *SubscriberSession) Filters() []string {
 	return res
 }
 
+// HasFilter reports whether this session holds filter.
+func (s *SubscriberSession) HasFilter(filter string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, held := s.nodes[filter]
+	return held
+}

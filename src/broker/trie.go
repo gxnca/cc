@@ -1,6 +1,8 @@
 package broker
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -70,18 +72,17 @@ func (t *Trie) RemoveSubscription(sub *SubscriberSession, filter string) {
 	t.mu.Unlock()
 }
 
-// RemoveSubscriber removes every filter of sub, when its session ends.
-func (t *Trie) RemoveSubscriber(sub *SubscriberSession) {
-	nodes := sub.DrainNodes()
-	if len(nodes) == 0 {
-		return
-	}
+// RemoveSubscriber removes every filter of subscriber, when its session ends, and returns them.
+func (t *Trie) RemoveSubscriber(subscriber *SubscriberSession) []string {
+	nodes := subscriber.DrainNodes()
 
 	t.mu.Lock()
 	for _, node := range nodes {
-		delete(node.subs, sub)
+		delete(node.subs, subscriber)
 	}
 	t.mu.Unlock()
+
+	return slices.Collect(maps.Keys(nodes))
 }
 
 // Match returns each subscriber with a filter matching topic once, with the strongest matching qos capped at pubQoS.

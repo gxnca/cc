@@ -661,3 +661,99 @@ func deliversLocally(broker *Broker, id, topic string) bool {
 	subscriber := broker.subscribers[id]
 	return subscriber != nil && broker.trie.IsSubscribed(subscriber, topic)
 }
+
+// TestFederation_NeighbourUnsubscribeKeepsLocalSubscriber verifies that b3's last subscriber dropping a filter does not cut off b2's own subscriber on it.
+func TestFederation_NeighbourUnsubscribeKeepsLocalSubscriber(t *testing.T) {
+	b1Addr, b2Addr, b3Addr, b1, _, _ := startTestLine(t)
+	subscriber2 := startTestClient(t, b2Addr, protocol.RoleSubscriber, "sub2")
+	subscriber3 := startTestClient(t, b3Addr, protocol.RoleSubscriber, "sub3")
+	subscriber2.subscribe(t, "north/*", protocol.G2)
+	waitUntil(t, func() bool { return forwardsToPeer(b1, "north/temp") })
+	subscriber3.subscribe(t, "north/*", protocol.G2)
+	subscriber3.unsubscribe(t, "north/*")
+	subscriber3.subscribe(t, "marker/*", protocol.G1)
+	waitUntil(t, func() bool { return forwardsToPeer(b1, "marker/x") })
+
+	publisher := startTestClient(t, b1Addr, protocol.RolePublisher, "pub1")
+	publisher.publish(t, protocol.Data{QoS: protocol.G2, MsgID: 1, Topic: "north/temp", Payload: []byte("x")})
+	subscriber2.waitForReceived(t, 1)
+}
+
+// TestFederation_LocalUnsubscribeKeepsDownstreamSubscriber verifies that b2's last local subscriber dropping a filter does not cut off b3's subscriber routed through b2.
+func TestFederation_LocalUnsubscribeKeepsDownstreamSubscriber(t *testing.T) {
+	b1Addr, b2Addr, b3Addr, b1, _, _ := startTestLine(t)
+	subscriber2 := startTestClient(t, b2Addr, protocol.RoleSubscriber, "sub2")
+	subscriber3 := startTestClient(t, b3Addr, protocol.RoleSubscriber, "sub3")
+	subscriber3.subscribe(t, "north/*", protocol.G2)
+	waitUntil(t, func() bool { return forwardsToPeer(b1, "north/temp") })
+	subscriber2.subscribe(t, "north/*", protocol.G2)
+	subscriber2.unsubscribe(t, "north/*")
+	subscriber2.subscribe(t, "marker/*", protocol.G1)
+	waitUntil(t, func() bool { return forwardsToPeer(b1, "marker/x") })
+
+	publisher := startTestClient(t, b1Addr, protocol.RolePublisher, "pub1")
+	publisher.publish(t, protocol.Data{QoS: protocol.G2, MsgID: 1, Topic: "north/temp", Payload: []byte("x")})
+	subscriber3.waitForReceived(t, 1)
+}
+
+// TestFederation_UnsubscribeOfUnheldFilterKeepsOthers verifies that an UNSUBSCRIBE for a filter its subscriber never had changes nothing for another subscriber on it.
+func TestFederation_UnsubscribeOfUnheldFilterKeepsOthers(t *testing.T) {
+	b1Addr, b2Addr, _, b1, _, _ := startTestLine(t)
+	subscriberA := startTestClient(t, b2Addr, protocol.RoleSubscriber, "subA")
+	subscriberB := startTestClient(t, b2Addr, protocol.RoleSubscriber, "subB")
+	subscriberA.subscribe(t, "north/*", protocol.G2)
+	waitUntil(t, func() bool { return forwardsToPeer(b1, "north/temp") })
+	subscriberB.unsubscribe(t, "north/*")
+	subscriberB.subscribe(t, "marker/*", protocol.G1)
+	waitUntil(t, func() bool { return forwardsToPeer(b1, "marker/x") })
+
+	publisher := startTestClient(t, b1Addr, protocol.RolePublisher, "pub1")
+	publisher.publish(t, protocol.Data{QoS: protocol.G2, MsgID: 1, Topic: "north/temp", Payload: []byte("x")})
+	subscriberA.waitForReceived(t, 1)
+}
+
+// TestFederation_RepeatedSubscribeThenUnsubscribeWithdraws verifies that one UNSUBSCRIBE withdraws a filter its subscriber sent SUBSCRIBE for twice.
+func TestFederation_RepeatedSubscribeThenUnsubscribeWithdraws(t *testing.T) {
+	_, b2Addr, _, b1, _, _ := startTestLine(t)
+	subscriber := startTestClient(t, b2Addr, protocol.RoleSubscriber, "sub2")
+	subscriber.subscribe(t, "north/*", protocol.G1)
+	subscriber.subscribe(t, "north/*", protocol.G2)
+	waitUntil(t, func() bool { return forwardsToPeer(b1, "north/temp") })
+	subscriber.unsubscribe(t, "north/*")
+	waitUntil(t, func() bool { return !forwardsToPeer(b1, "north/temp") })
+}
+
+// TestFederation_LostNeighbourWithdrawsItsFilters verifies that when b3 goes away, b2 withdraws from b1 the filters only b3 needed.
+func TestFederation_LostNeighbourWithdrawsItsFilters(t *testing.T) {
+	_, _, b3Addr, b1, _, b3 := startTestLine(t)
+	subscriber3 := startTestClient(t, b3Addr, protocol.RoleSubscriber, "sub3")
+	subscriber3.subscribe(t, "north/*", protocol.G2)
+	waitUntil(t, func() bool { return forwardsToPeer(b1, "north/temp") })
+	b3.Close()
+	waitUntil(t, func() bool { return !forwardsToPeer(b1, "north/temp") })
+}
+
+// startTestLine starts b1 - b2 - b3, with b1 and b3 dialing b2, and waits until both links are up.
+func startTestLine(t *testing.T) (b1Addr, b2Addr, b3Addr string, b1, b2, b3 *Broker) {
+	t.Helper()
+	b2, b2Addr, _ = startTestBroker(t, "b2", nil)
+	b1, b1Addr, _ = startTestBroker(t, "b1", []string{b2Addr})
+	b3, b3Addr, _ = startTestBroker(t, "b3", []string{b2Addr})
+	t.Cleanup(func() {
+		b1.Close()
+		b2.Close()
+		b3.Close()
+	})
+	waitForPeers(t, b2, 2, 2*time.Second)
+	waitForPeers(t, b1, 1, 2*time.Second)
+	waitForPeers(t, b3, 1, 2*time.Second)
+	return b1Addr, b2Addr, b3Addr, b1, b2, b3
+}
+
+// unsubscribe sends UNSUBSCRIBE for filter.
+func (client *testClient) unsubscribe(t *testing.T, filter string) {
+	t.Helper()
+	if err := protocol.WriteFrame(client.control, protocol.Unsubscribe{Filter: filter}); err != nil {
+		t.Fatal(err)
+	}
+}

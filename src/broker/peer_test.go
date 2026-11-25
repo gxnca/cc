@@ -73,76 +73,66 @@ func TestBroker_PeerDeliverAndSplitHorizon(t *testing.T) {
 	}
 }
 
-// TestBroker_SubscriptionPropagation verifies reference counting and propagation of SUBSCRIBE / UNSUBSCRIBE to peers.
+// TestBroker_SubscriptionPropagation verifies that a neighbour gets SUBSCRIBE when the first local subscriber takes a filter and UNSUBSCRIBE when the last one drops it.
 func TestBroker_SubscriptionPropagation(t *testing.T) {
-	b := createTestBroker()
+	broker := createTestBroker()
 
-	cServer, cClient := net.Pipe()
-	defer cServer.Close()
-	defer cClient.Close()
+	peerServer, peerClient := net.Pipe()
+	defer peerServer.Close()
+	defer peerClient.Close()
+	peer := NewPeerSession("peer1", peerServer, netip.MustParseAddrPort("127.0.0.1:8001"))
+	broker.peers["peer1"] = peer
 
-	peerAddr := netip.MustParseAddrPort("127.0.0.1:8001")
-	peer := NewPeerSession("peer1", cServer, peerAddr)
-	b.peers["peer1"] = peer
+	subscriber1Pipe, _ := net.Pipe()
+	subscriber1 := NewSubscriberSession("sub1", subscriber1Pipe, netip.MustParseAddrPort("127.0.0.1:9001"))
+	broker.subscribers["sub1"] = subscriber1
+	subscriber2Pipe, _ := net.Pipe()
+	subscriber2 := NewSubscriberSession("sub2", subscriber2Pipe, netip.MustParseAddrPort("127.0.0.1:9002"))
+	broker.subscribers["sub2"] = subscriber2
 
-	sub1Pipe, _ := net.Pipe()
-	sub1 := NewSubscriberSession("sub1", sub1Pipe, netip.MustParseAddrPort("127.0.0.1:9001"))
-	sub2Pipe, _ := net.Pipe()
-	sub2 := NewSubscriberSession("sub2", sub2Pipe, netip.MustParseAddrPort("127.0.0.1:9002"))
-
-	// sub1 subscribes to north/*
-	go b.AddLocalSubscription(sub1, "north/*", protocol.G1)
-
-	// Peer should receive SUBSCRIBE frame
-	frame1, err := protocol.ReadFrame(cClient)
+	go broker.Subscribe(subscriber1, "north/*", protocol.G1)
+	frame, err := protocol.ReadFrame(peerClient)
 	if err != nil {
 		t.Fatalf("failed to read frame from peer: %v", err)
 	}
-	subMsg, ok := frame1.(protocol.Subscribe)
-	if !ok || subMsg.Filter != "north/*" {
-		t.Fatalf("expected Subscribe for north/*, got: %+v", frame1)
+	if subscribe, ok := frame.(protocol.Subscribe); !ok || subscribe.Filter != "north/*" {
+		t.Fatalf("expected Subscribe for north/*, got: %+v", frame)
 	}
 
-	// sub2 subscribes to same filter north/* -> should NOT trigger another SUBSCRIBE to peer
-	b.AddLocalSubscription(sub2, "north/*", protocol.G2)
+	broker.Subscribe(subscriber2, "north/*", protocol.G2)
+	broker.Unsubscribe(subscriber1, "north/*")
 
-	// sub1 unsubscribes -> count goes to 1 -> should NOT trigger UNSUBSCRIBE to peer
-	b.RemoveLocalSubscription(sub1, "north/*")
-
-	// sub2 unsubscribes -> count goes to 0 -> should trigger UNSUBSCRIBE to peer
-	go b.RemoveLocalSubscription(sub2, "north/*")
-
-	frame2, err := protocol.ReadFrame(cClient)
+	go broker.Unsubscribe(subscriber2, "north/*")
+	frame, err = protocol.ReadFrame(peerClient)
 	if err != nil {
 		t.Fatalf("failed to read unsubscribe frame from peer: %v", err)
 	}
-	unsubMsg, ok := frame2.(protocol.Unsubscribe)
-	if !ok || unsubMsg.Filter != "north/*" {
-		t.Fatalf("expected Unsubscribe for north/*, got: %+v", frame2)
+	if unsubscribe, ok := frame.(protocol.Unsubscribe); !ok || unsubscribe.Filter != "north/*" {
+		t.Fatalf("expected Unsubscribe for north/*, got: %+v", frame)
 	}
 }
 
-// TestBroker_SyncSubscriptionsToPeer verifies that a newly connecting peer immediately receives active subscriptions.
-func TestBroker_SyncSubscriptionsToPeer(t *testing.T) {
-	b := createTestBroker()
+// TestBroker_SyncPeer verifies that a newly connected neighbour immediately receives the active subscriptions.
+func TestBroker_SyncPeer(t *testing.T) {
+	broker := createTestBroker()
 
-	subPipe, _ := net.Pipe()
-	sub := NewSubscriberSession("sub1", subPipe, netip.MustParseAddrPort("127.0.0.1:9001"))
-	b.AddLocalSubscription(sub, "sensors/temp", protocol.G2)
+	subscriberPipe, _ := net.Pipe()
+	subscriber := NewSubscriberSession("sub1", subscriberPipe, netip.MustParseAddrPort("127.0.0.1:9001"))
+	broker.subscribers["sub1"] = subscriber
+	broker.Subscribe(subscriber, "sensors/temp", protocol.G2)
 
-	cServer, cClient := net.Pipe()
-	defer cServer.Close()
-	defer cClient.Close()
+	peerServer, peerClient := net.Pipe()
+	defer peerServer.Close()
+	defer peerClient.Close()
+	peer := NewPeerSession("peer1", peerServer, netip.MustParseAddrPort("127.0.0.1:8001"))
+	broker.peers["peer1"] = peer
+	go broker.SyncPeer(peer)
 
-	peer := NewPeerSession("peer1", cServer, netip.MustParseAddrPort("127.0.0.1:8001"))
-	go b.SyncSubscriptionsToPeer(peer)
-
-	frame, err := protocol.ReadFrame(cClient)
+	frame, err := protocol.ReadFrame(peerClient)
 	if err != nil {
 		t.Fatalf("failed to read sync frame: %v", err)
 	}
-	syncSub, ok := frame.(protocol.Subscribe)
-	if !ok || syncSub.Filter != "sensors/temp" {
+	if subscribe, ok := frame.(protocol.Subscribe); !ok || subscribe.Filter != "sensors/temp" {
 		t.Fatalf("expected synced Subscribe for sensors/temp, got: %+v", frame)
 	}
 }
