@@ -7,6 +7,7 @@
 // Send and SendBatch give each datagram the next seq of its peer and block
 // while the peer has 8 datagrams waiting for an ACK. SendBatch packs several
 // publications into one BUNDLE, sent, ACKed and retransmitted as one datagram.
+// What goes in a BUNDLE is decided by the sender roles; see common.BundleHold.
 //
 // A datagram is resent with the same seq when its timer expires: first after
 // the peer's RTO (from measured RTTs), then doubling up to 1 s. It is also

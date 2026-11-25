@@ -20,6 +20,7 @@ const confirmationPollInterval = 20 * time.Millisecond
 // eventSender is the part of transport.Conn this package uses, so tests can fake it.
 type eventSender interface {
 	SendBatch(peer netip.AddrPort, batch []protocol.Data) error
+	WaitForWindow(peer netip.AddrPort) error
 	Unacked(peer netip.AddrPort) (int, time.Time)
 }
 
@@ -32,17 +33,19 @@ type flowPublisher struct {
 	outbox         *publisherOutbox
 }
 
-// publisherOutbox queues publications between the flows and the dispatcher, so publications waiting for the window go out together as one BUNDLE.
+// publisherOutbox queues publications between the flows and the dispatcher, so publications waiting for the window or the hold go out together as one BUNDLE.
 type publisherOutbox struct {
 	mutex        sync.Mutex
 	queue        []protocol.Data
+	queuedAt     []time.Time // when each queued publication was enqueued
 	queueChanged *sync.Cond
 	closed       bool
-	err          error // first send failure; once set, the queue is dropped and Enqueue fails
+	err          error         // first send failure; once set, the queue is dropped and Enqueue fails
+	hold         time.Duration // see WaitForBundle; common.BundleHold outside tests
 }
 
 func newPublisherOutbox() *publisherOutbox {
-	outbox := &publisherOutbox{}
+	outbox := &publisherOutbox{hold: common.BundleHold}
 	outbox.queueChanged = sync.NewCond(&outbox.mutex)
 	return outbox
 }
@@ -57,8 +60,29 @@ func (outbox *publisherOutbox) Enqueue(publication protocol.Data) error {
 		return errors.New("outbox closed")
 	}
 	outbox.queue = append(outbox.queue, publication)
+	outbox.queuedAt = append(outbox.queuedAt, time.Now())
 	outbox.queueChanged.Signal()
 	return nil
+}
+
+// WaitForBundle blocks until something is queued; then, if linkBusy, until the oldest queued publication has waited hold, more than one BUNDLE is queued or the outbox closes. False once closed and empty, or after a send failure.
+func (outbox *publisherOutbox) WaitForBundle(linkBusy func() bool) bool {
+	outbox.mutex.Lock()
+	defer outbox.mutex.Unlock()
+
+	for len(outbox.queue) == 0 && !outbox.closed && outbox.err == nil {
+		outbox.queueChanged.Wait()
+	}
+	if outbox.err != nil || len(outbox.queue) == 0 {
+		return false
+	}
+	// An idle link sends at once; a busy one would get a lone publication now and a full BUNDLE an RTT later, so it waits briefly to fill this one
+	if linkBusy() {
+		common.WaitUntil(outbox.queueChanged, outbox.queuedAt[0].Add(outbox.hold), func() bool {
+			return outbox.err != nil || outbox.closed || 1+protocol.BundleFit(outbox.queue[0], outbox.queue[1:]) < len(outbox.queue)
+		})
+	}
+	return outbox.err == nil
 }
 
 // DequeueBundle blocks until something is queued and returns the oldest publications that fit in one BUNDLE; false once closed and empty, or after a send failure.
@@ -77,6 +101,7 @@ func (outbox *publisherOutbox) DequeueBundle() ([]protocol.Data, bool) {
 	bundle := slices.Clone(outbox.queue[:fitting])
 	clear(outbox.queue[:fitting]) // lets the payloads be freed while the queue lives on
 	outbox.queue = outbox.queue[fitting:]
+	outbox.queuedAt = outbox.queuedAt[fitting:]
 	return bundle, true
 }
 
@@ -93,6 +118,7 @@ func (outbox *publisherOutbox) SetError(err error) {
 	if outbox.err == nil {
 		outbox.err = err
 		outbox.queue = nil
+		outbox.queuedAt = nil
 		outbox.queueChanged.Broadcast()
 	}
 }
@@ -213,9 +239,20 @@ func (flows *flowPublisher) publishAll(configuredFlows []common.Flow, drain time
 	return nil
 }
 
-// runDispatcher sends what the outbox holds, one BUNDLE at a time, until it is closed and empty.
+// runDispatcher sends what the outbox holds, one BUNDLE at a time, until it is closed and empty; it takes the BUNDLE only after the window wait, so what queues meanwhile goes in it.
 func (flows *flowPublisher) runDispatcher(outbox *publisherOutbox) error {
+	linkBusy := func() bool {
+		inFlight, _ := flows.sender.Unacked(flows.brokerData)
+		return inFlight > 0
+	}
 	for {
+		if !outbox.WaitForBundle(linkBusy) {
+			return nil
+		}
+		if err := flows.sender.WaitForWindow(flows.brokerData); err != nil {
+			outbox.SetError(err)
+			return err
+		}
 		bundle, ok := outbox.DequeueBundle()
 		if !ok {
 			return nil
