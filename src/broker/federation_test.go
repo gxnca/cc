@@ -782,6 +782,34 @@ func TestFederation_RedialReplacesStaleSession(t *testing.T) {
 	subscriber.waitForReceived(t, 1)
 }
 
+// TestFederation_RefusedDialerRedialsWhenWinnerEnds verifies that a broker whose dial lost the tie-break dials again once the winning session ends, so the link comes back even if the winner's side cannot redial.
+func TestFederation_RefusedDialerRedialsWhenWinnerEnds(t *testing.T) {
+	brokerX, addrX, _ := startTestBroker(t, "x", nil)
+	defer brokerX.Close()
+	brokerY, addrY, _ := startTestBroker(t, "y", nil)
+	defer brokerY.Close()
+	lower, higher, lowerAddr, higherAddr := brokerX, brokerY, addrX, addrY
+	if brokerY.cfg.DataPort < brokerX.cfg.DataPort {
+		lower, higher, lowerAddr, higherAddr = brokerY, brokerX, addrY, addrX
+	}
+
+	proxy := startTestTCPProxy(t, higherAddr)
+	go lower.connectPeer(proxy.listener.Addr().String())
+	waitForPeers(t, higher, 1, 2*time.Second)
+	winner := onlyPeerSession(higher)
+	go higher.connectPeer(lowerAddr)
+	time.Sleep(300 * time.Millisecond)
+	if onlyPeerSession(higher) != winner {
+		t.Fatal("the higher broker's dial replaced the lower broker's session")
+	}
+
+	proxy.close()
+	waitUntil(t, func() bool {
+		peer := onlyPeerSession(higher)
+		return peer != nil && peer != winner && peer.dialedByUs
+	})
+}
+
 // testTCPProxy forwards each connection it accepts to target.
 type testTCPProxy struct {
 	listener net.Listener
@@ -801,15 +829,18 @@ func startTestTCPProxy(t *testing.T, target string) *testTCPProxy {
 	}
 	proxy := &testTCPProxy{listener: listener, target: target}
 	go proxy.forward()
-	t.Cleanup(func() {
-		_ = listener.Close()
-		proxy.mu.Lock()
-		defer proxy.mu.Unlock()
-		for _, conn := range append(proxy.dialerSides, proxy.targetSides...) {
-			_ = conn.Close()
-		}
-	})
+	t.Cleanup(proxy.close)
 	return proxy
+}
+
+// close stops accepting and closes both ends of every connection, so each side sees its session end.
+func (proxy *testTCPProxy) close() {
+	_ = proxy.listener.Close()
+	proxy.mu.Lock()
+	defer proxy.mu.Unlock()
+	for _, conn := range append(proxy.dialerSides, proxy.targetSides...) {
+		_ = conn.Close()
+	}
 }
 
 // forward accepts connections and copies bytes both ways without ever closing the target's side, so a cut stays invisible to the target.

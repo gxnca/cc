@@ -185,6 +185,7 @@ func (broker *Broker) servePeerSession(conn net.Conn, id string, addr netip.Addr
 			broker.transport.RemovePeer(addr)
 		}
 		broker.mu.Unlock()
+		close(peer.ended)
 
 		broker.RemoveSubscriptions(peer.subSession)
 		peer.Close()
@@ -218,63 +219,60 @@ func (broker *Broker) ConnectPeers() {
 	}
 }
 
-// connectPeer keeps a session with the neighbour at peerControl, redialing whenever the dial or handshake fails or the session ends, until the broker closes.
+// peerRedialDelay is the pause before each new dial to a neighbour.
+const peerRedialDelay = 200 * time.Millisecond
+
+// connectPeer keeps a session with the neighbour at peerControl, redialing whenever the dial or handshake fails or no session with it is left, until the broker closes.
 func (broker *Broker) connectPeer(peerControl string) {
 	for {
-		select {
-		case <-broker.done:
+		if peerDataAddr, err := broker.dialPeer(peerControl); err == nil && !broker.waitForNoPeerSession(peerDataAddr) {
 			return
-		default:
 		}
-
-		conn, err := net.DialTimeout("tcp", peerControl, 5*time.Second)
-		if err != nil {
-			select {
-			case <-broker.done:
-				return
-			case <-time.After(200 * time.Millisecond):
-				continue
-			}
+		if !broker.waitUnlessClosed(peerRedialDelay) {
+			return
 		}
+	}
+}
 
-		peerDataAddr, err := transport.Handshake(conn, protocol.RoleBroker, broker.id, uint16(broker.cfg.DataPort))
-		if err != nil {
-			conn.Close()
-			select {
-			case <-broker.done:
-				return
-			case <-time.After(200 * time.Millisecond):
-				continue
-			}
-		}
+// dialPeer dials the neighbour at peerControl and serves the session until it ends or loses the tie-break, returning the neighbour's data address.
+func (broker *Broker) dialPeer(peerControl string) (netip.AddrPort, error) {
+	conn, err := net.DialTimeout("tcp", peerControl, 5*time.Second)
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	defer conn.Close()
 
-		broker.servePeerSession(conn, peerControl, peerDataAddr, true)
-		conn.Close()
+	peerDataAddr, err := transport.Handshake(conn, protocol.RoleBroker, broker.id, uint16(broker.cfg.DataPort))
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	broker.servePeerSession(conn, peerControl, peerDataAddr, true)
+	return peerDataAddr, nil
+}
 
-		// If a peer session with this data address is currently active, wait until it drops before reconnecting
+// waitForNoPeerSession waits until the broker has no session with the neighbour at dataAddr, such as the one that won the tie-break, and reports false if the broker closed first.
+func (broker *Broker) waitForNoPeerSession(dataAddr netip.AddrPort) bool {
+	for {
 		broker.mu.RLock()
-		active := broker.peers[peerDataAddr.String()] != nil
+		peer := broker.peers[dataAddr.String()]
 		broker.mu.RUnlock()
-		if active {
-			for {
-				select {
-				case <-broker.done:
-					return
-				case <-time.After(500 * time.Millisecond):
-				}
-				broker.mu.RLock()
-				stillActive := broker.peers[peerDataAddr.String()] != nil
-				broker.mu.RUnlock()
-				if !stillActive {
-					break
-				}
-			}
+		if peer == nil {
+			return true
 		}
-
 		select {
 		case <-broker.done:
-			return
-		case <-time.After(200 * time.Millisecond):
+			return false
+		case <-peer.ended:
 		}
+	}
+}
+
+// waitUnlessClosed waits for delay and reports false if the broker closed first.
+func (broker *Broker) waitUnlessClosed(delay time.Duration) bool {
+	select {
+	case <-broker.done:
+		return false
+	case <-time.After(delay):
+		return true
 	}
 }

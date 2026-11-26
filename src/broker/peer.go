@@ -16,6 +16,7 @@ type PeerSession struct {
 	subSession *SubscriberSession // manages the outbound UDP data queue and presence in Trie
 	announced  map[string]bool    // filters sent to this neighbour in a SUBSCRIBE and not withdrawn since; guarded by Broker.announceMu
 	dialedByUs bool               // this broker dialed the session, rather than the neighbour
+	ended      chan struct{}      // closed once the session has left Broker.peers
 
 	writeMu sync.Mutex // serializes writes on tcpConn
 }
@@ -28,6 +29,7 @@ func NewPeerSession(id string, conn net.Conn, dataAddr netip.AddrPort) *PeerSess
 		dataAddr:   dataAddr,
 		subSession: NewSubscriberSession(id, conn, dataAddr),
 		announced:  make(map[string]bool),
+		ended:      make(chan struct{}),
 	}
 }
 
