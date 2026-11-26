@@ -156,13 +156,9 @@ func (broker *Broker) HandleIncomingPeer(conn net.Conn, id string, addr netip.Ad
 func (broker *Broker) servePeerSession(conn net.Conn, id string, addr netip.AddrPort, isOutgoing bool) {
 	peerKey := addr.String()
 
-	var localAddr netip.AddrPort
-	if bindIP, err := netip.ParseAddr(broker.cfg.Bind); err == nil {
-		localAddr = netip.AddrPortFrom(bindIP.Unmap(), uint16(broker.cfg.DataPort))
-	} else {
-		localAddr = netip.AddrPortFrom(netip.IPv4Unspecified(), uint16(broker.cfg.DataPort))
-	}
-	localVsPeer := localAddr.Compare(addr)
+	// Our address as the neighbour sees it, taken from the connection like addr rather than from bind, so both sides compare the same two addresses
+	localIP := conn.LocalAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
+	localVsPeer := netip.AddrPortFrom(localIP, uint16(broker.cfg.DataPort)).Compare(addr)
 
 	broker.mu.Lock()
 	existing := broker.peers[peerKey]

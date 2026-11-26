@@ -17,6 +17,12 @@ import (
 // helper to create a running broker on dynamic ports for integration testing.
 func startTestBroker(t *testing.T, id string, peers []string, existingListener ...net.Listener) (*Broker, string, *transport.Conn) {
 	t.Helper()
+	return startTestBrokerBound(t, id, "127.0.0.1", peers, existingListener...)
+}
+
+// startTestBrokerBound is startTestBroker with bind set in the broker's config; the sockets still listen on loopback.
+func startTestBrokerBound(t *testing.T, id, bind string, peers []string, existingListener ...net.Listener) (*Broker, string, *transport.Conn) {
+	t.Helper()
 
 	var tcpListener net.Listener
 	var err error
@@ -38,7 +44,7 @@ func startTestBroker(t *testing.T, id string, peers []string, existingListener .
 	udpPort := udpConn.LocalAddr().(*net.UDPAddr).Port
 
 	cfg := common.Config{
-		Bind:        "127.0.0.1",
+		Bind:        bind,
 		ControlPort: tcpPort,
 		DataPort:    udpPort,
 		Duration:    10 * time.Second,
@@ -835,4 +841,40 @@ func (proxy *testTCPProxy) cutDialerSide() {
 		_ = conn.Close()
 	}
 	proxy.dialerSides = nil
+}
+
+// TestFederation_MutualPeersWithWildcardBindKeepOneSession verifies that two brokers bound to 0.0.0.0 that list each other settle on one session and keep it.
+func TestFederation_MutualPeersWithWildcardBindKeepOneSession(t *testing.T) {
+	listenerA, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listenerB, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	brokerA, _, _ := startTestBrokerBound(t, "a", "0.0.0.0", []string{listenerB.Addr().String()}, listenerA)
+	defer brokerA.Close()
+	brokerB, _, _ := startTestBrokerBound(t, "b", "0.0.0.0", []string{listenerA.Addr().String()}, listenerB)
+	defer brokerB.Close()
+	waitForPeers(t, brokerA, 1, 2*time.Second)
+	waitForPeers(t, brokerB, 1, 2*time.Second)
+	time.Sleep(500 * time.Millisecond)
+
+	sessionA, sessionB := onlyPeerSession(brokerA), onlyPeerSession(brokerB)
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if onlyPeerSession(brokerA) != sessionA || onlyPeerSession(brokerB) != sessionB || sessionA == nil || sessionB == nil {
+			t.Fatal("the session between a and b keeps changing or is gone")
+		}
+	}
+}
+
+// onlyPeerSession returns broker's single neighbour session, or nil if it has none.
+func onlyPeerSession(broker *Broker) *PeerSession {
+	broker.mu.RLock()
+	defer broker.mu.RUnlock()
+	for _, peer := range broker.peers {
+		return peer
+	}
+	return nil
 }
