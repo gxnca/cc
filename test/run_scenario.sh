@@ -13,7 +13,7 @@ scenarios_dir="$repo/test/scenarios"
 out_root="${CC_TEST_OUT:-/tmp/cc-tp2-test}"
 all_scenarios=(
 	first-publication burst loss short-freeze long-freeze fan-out overlapping-filters independence g2-loss
-	multi-broker-line multi-broker-burst multi-broker-freeze multi-broker-late-join
+	multi-broker-line multi-broker-burst multi-broker-freeze multi-broker-late-join multi-broker-unsubscribe
 )
 
 now_ms() { date +%s%3N; }
@@ -37,6 +37,8 @@ role_kind() {
 
 # subscription_args SUB_CONF PUB_CONF: the --filter and --g2 options for check_logs.sh, one per line.
 # A topic is G2 when the flow is qos=2 and so is the strongest filter of the subscriber that matches it.
+# Scenarios time their at actions before publishing starts, so an at subscribe counts as a filter from the
+# start and an at unsubscribe as one never held; at entries are applied in file order.
 subscription_args() {
 	awk '
 		function matches(filter, topic) {
@@ -54,15 +56,18 @@ subscription_args() {
 			qos = 0
 			for (i = 2; i <= words; i++) if (word[i] ~ /^qos=/) qos = substr(word[i], 5) + 0
 		}
-		FILENAME == ARGV[1] && key == "subscribe" { filterQoS[word[1]] = qos; print "--filter"; print word[1] }
+		FILENAME == ARGV[1] && key == "subscribe" { filterQoS[word[1]] = qos }
 		FILENAME == ARGV[1] && key == "at" && word[2] ~ /^subscribe=/ {
 			sub(/^subscribe=/, "", word[2])
 			filterQoS[word[2]] = qos
-			print "--filter"
-			print word[2]
+		}
+		FILENAME == ARGV[1] && key == "at" && word[2] ~ /^unsubscribe=/ {
+			sub(/^unsubscribe=/, "", word[2])
+			delete filterQoS[word[2]]
 		}
 		FILENAME == ARGV[2] && key == "publish" { flowQoS[word[1]] = qos }
 		END {
+			for (filter in filterQoS) { print "--filter"; print filter }
 			for (topic in flowQoS) {
 				strongest = 0
 				for (filter in filterQoS) if (matches(filter, topic) && filterQoS[filter] > strongest) strongest = filterQoS[filter]
