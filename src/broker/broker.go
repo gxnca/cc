@@ -227,16 +227,12 @@ func (broker *Broker) EvictionLoop() {
 	}
 }
 
-// CheckEvictions closes the session of every subscriber or peer silent for evict_after while datagrams wait for its ACK.
+// CheckEvictions closes the session of every subscriber silent for evict_after while datagrams wait for its ACK; a silent neighbour is never evicted, since the subscribers behind it were not and would lose what is queued for it.
 func (broker *Broker) CheckEvictions() {
 	broker.mu.RLock()
 	subscribers := make([]*SubscriberSession, 0, len(broker.subscribers))
 	for _, subscriber := range broker.subscribers {
 		subscribers = append(subscribers, subscriber)
-	}
-	peers := make([]*PeerSession, 0, len(broker.peers))
-	for _, peer := range broker.peers {
-		peers = append(peers, peer)
 	}
 	broker.mu.RUnlock()
 
@@ -245,12 +241,6 @@ func (broker *Broker) CheckEvictions() {
 		waiting, silentSince := broker.transport.Unacked(subscriber.dataAddr)
 		if waiting > 0 && now.Sub(silentSince) >= broker.cfg.EvictAfter {
 			_ = subscriber.Close()
-		}
-	}
-	for _, peer := range peers {
-		waiting, silentSince := broker.transport.Unacked(peer.dataAddr)
-		if waiting > 0 && now.Sub(silentSince) >= broker.cfg.EvictAfter {
-			_ = peer.Close()
 		}
 	}
 }

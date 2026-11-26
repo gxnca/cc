@@ -390,36 +390,25 @@ func TestFederation_SplitHorizonNoLoops(t *testing.T) {
 	}
 }
 
-// TestFederation_PeerEvictionOnSilence verifies that when a peer stops ACKing datagrams,
-// it is evicted after evict_after expires.
-func TestFederation_PeerEvictionOnSilence(t *testing.T) {
-	b := createTestBroker()
-	b.cfg.EvictAfter = 100 * time.Millisecond
+// TestFederation_SilentPeerIsNotEvicted verifies that a neighbour silent for longer than evict_after keeps its session and its queue.
+func TestFederation_SilentPeerIsNotEvicted(t *testing.T) {
+	broker := createTestBroker()
+	broker.cfg.EvictAfter = 100 * time.Millisecond
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
+	peerServer, peerClient := net.Pipe()
+	defer peerServer.Close()
+	defer peerClient.Close()
 	peerAddr := netip.MustParseAddrPort("127.0.0.1:8001")
-	peer := NewPeerSession("silentPeer", c1, peerAddr)
-	b.peers["silentPeer"] = peer
-	b.trie.AddSubscription(peer.subSession, "north/*", protocol.G1)
+	peer := NewPeerSession("silentPeer", peerServer, peerAddr)
+	broker.peers["silentPeer"] = peer
+	broker.trie.AddSubscription(peer.subSession, "north/*", protocol.G1)
+	broker.transport.(*fakeTransport).SetUnacked(peerAddr, 5, time.Now().Add(-200*time.Millisecond))
 
-	// Set unacknowledged state past evict_after
-	b.transport.(*fakeTransport).SetUnacked(peerAddr, 5, time.Now().Add(-200*time.Millisecond))
+	broker.CheckEvictions()
 
-	b.CheckEvictions()
-
-	b.mu.RLock()
-	_, stillExists := b.peers["silentPeer"]
-	b.mu.RUnlock()
-
-	// TCP connection should be closed
-	oneByte := make([]byte, 1)
-	_, err := c2.Read(oneByte)
-	if err == nil {
-		t.Fatalf("expected silent peer TCP connection to be closed by eviction")
+	if !peer.subSession.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/temp"}) {
+		t.Fatal("the silent neighbour's session was closed")
 	}
-	_ = stillExists
 }
 
 // waitForPeers polls until broker has the expected number of connected peers or times out.
