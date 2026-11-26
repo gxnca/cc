@@ -1,8 +1,11 @@
-# Tests for phases 1, 2 and 3
+# Tests for phases 1 to 4
 
-Each folder in `scenarios/` is one test run: the configs for broker1, pub1 and
-one or more subscribers (with the CORE addresses), and a `scenario.env` with a
-short description and, for some, a subscriber to freeze or extra checks.
+Each folder in `scenarios/` is one test run: the configs for the brokers, pub1
+and one or more subscribers (with the CORE addresses), and a `scenario.env`
+with a short description and, for some, a role to freeze or extra checks. A
+frozen role (`freeze_role`) is stopped once `freeze_trigger`'s log (by default
+its own) has `freeze_after_lines` lines; a broker writes no log, so freezing
+one names another role as the trigger.
 
 Phases 1 and 2:
 
@@ -26,6 +29,8 @@ Phase 4 (Multi-broker federation):
 - `multi-broker-freeze`: sub1 on broker3 is frozen for 3 s; recovers without eviction and receives everything while sub2 on broker2 keeps receiving uninterrupted
 - `multi-broker-late-join`: dynamic subscription added during execution (`at`) on broker3 propagates upstream across the 3 brokers before publications begin
 - `multi-broker-unsubscribe`: before publishing starts, sub1 on broker3 cancels `north/*` (`at`) while sub2 on broker2 keeps it, and sub3 on broker2 cancels `south/*` while sub1 keeps it (sub3 keeps only `east/*`, so no other filter hides a lost route); each keeps getting exactly what it still holds
+- `broker-short-freeze`: broker2, in the middle of the line, is stopped for 3 s (less than evict_after); sub1 on broker3 and sub2 on broker2 lose nothing
+- `broker-long-freeze`: the same for 7 s (more than evict_after); a neighbour is never evicted, so they still lose nothing
 
 ## Running locally
 
@@ -67,8 +72,9 @@ Use the same configs. Open a shell on broker1, pub1 and each subscriber, run
 
 The subscriber addresses are in the first line of each config (sub1 on
 10.0.2.31, sub2 on 10.0.2.32, ...). For the freeze tests, use `kill -STOP <pid>`
-and `kill -CONT <pid>` on the subscriber from another shell. Packet loss is set
-on the L1 link, and captures are taken on L1 from r1.
+and `kill -CONT <pid>` on the frozen role (a subscriber, or broker2 for the
+broker freezes) from another shell. Packet loss is set on the L1 link, and
+captures are taken on L1 from r1.
 
 When it ends, check each subscriber's log, passing its filters and its G2 topics:
 

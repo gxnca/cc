@@ -3,7 +3,7 @@
 #
 #   test/run_scenario.sh <scenario>... | all
 #
-# Deletes bin/, starts every role together through run.sh, stops a subscriber if the
+# Deletes bin/, starts every role together through run.sh, stops a role if the
 # scenario asks for it, waits for everyone to finish and checks the results.
 # Output goes to /tmp/cc-tp2-test/<scenario>/, or to $CC_TEST_OUT if it is set.
 set -uo pipefail
@@ -14,6 +14,7 @@ out_root="${CC_TEST_OUT:-/tmp/cc-tp2-test}"
 all_scenarios=(
 	first-publication burst loss short-freeze long-freeze fan-out overlapping-filters independence g2-loss
 	multi-broker-line multi-broker-burst multi-broker-freeze multi-broker-late-join multi-broker-unsubscribe
+	broker-short-freeze broker-long-freeze
 )
 
 now_ms() { date +%s%3N; }
@@ -84,8 +85,10 @@ run_one() {
 		echo "unknown scenario: $name" >&2
 		return 2
 	fi
-	local description="" freeze_subscriber="sub1" freeze_after_lines="" freeze_seconds="" max_delay_ms="" no_duplicates=""
+	local description="" freeze_role="sub1" freeze_trigger="" freeze_after_lines="" freeze_seconds="" max_delay_ms="" no_duplicates=""
 	source "$scenario_dir/scenario.env"
+	# A broker writes no log, so freezing one needs another role's log to count lines
+	[ -n "$freeze_trigger" ] || freeze_trigger=$freeze_role
 
 	local out="$out_root/$name"
 	rm -rf "$out"
@@ -130,20 +133,20 @@ run_one() {
 		pid[$role]=$!
 	done
 
-	# run.sh uses exec, so once the subscriber is logging its pid is the subscriber itself
+	# run.sh uses exec right after the build, so once a role is logging the frozen role's pid is its binary
 	local freezer=""
 	if [ -n "$freeze_seconds" ]; then
 		(
-			frozen_log="$out/$freeze_subscriber.log"
+			trigger_log="$out/$freeze_trigger.log"
 			give_up=$(($(now_ms) + 60000))
-			until [ -f "$frozen_log" ] && [ "$(wc -l <"$frozen_log")" -ge "$freeze_after_lines" ]; do
+			until [ -f "$trigger_log" ] && [ "$(wc -l <"$trigger_log")" -ge "$freeze_after_lines" ]; do
 				[ "$(now_ms)" -lt "$give_up" ] || exit 0
 				sleep 0.05
 			done
 			now_ms >"$out/freeze_start_ms"
-			kill -STOP "${pid[$freeze_subscriber]}"
+			kill -STOP "${pid[$freeze_role]}"
 			sleep "$freeze_seconds"
-			kill -CONT "${pid[$freeze_subscriber]}"
+			kill -CONT "${pid[$freeze_role]}"
 		) &
 		freezer=$!
 	fi
@@ -194,14 +197,14 @@ run_one() {
 	done
 
 	if [ -n "$freeze_seconds" ] && [ ! -f "$out/freeze_start_ms" ]; then
-		failures+=("$freeze_subscriber never logged $freeze_after_lines lines, so it was never stopped")
+		failures+=("$freeze_trigger never logged $freeze_after_lines lines, so $freeze_role was never stopped")
 	fi
 
 	local subscriber check_args check_status
 	for subscriber in "${subscribers[@]}"; do
 		mapfile -t check_args < <(subscription_args "$out/$subscriber.conf" "$out/pub1.conf")
 		[ -z "$no_duplicates" ] || check_args+=(--no-duplicates)
-		if [ -n "$freeze_seconds" ] && [ "$subscriber" = "$freeze_subscriber" ]; then
+		if [ -n "$freeze_seconds" ] && [ "$subscriber" = "$freeze_role" ]; then
 			if [ -f "$out/freeze_start_ms" ] && [ $((freeze_seconds * 1000)) -gt "$evict_after_ms" ]; then
 				# It should be evicted about evict_after after the freeze; we give it one extra second
 				check_args+=(--cutoff $(($(cat "$out/freeze_start_ms") + evict_after_ms + 1000)))
