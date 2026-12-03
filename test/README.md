@@ -35,38 +35,88 @@ Phase 4 (Multi-broker federation):
 
 ## Running locally
 
-```sh
-test/run_scenario.sh all
-test/run_scenario.sh fan-out independence
-```
-
-The script deletes `bin/`, starts every role at the same time through `run.sh`
-from another folder, and waits for them to finish. Then it checks that the code
-was built only once, that everyone exited with 0, that the broker and the
-subscribers did not exit before their duration, and runs `check_logs.sh` for
-each subscriber. It reads each subscriber's filters from its config, so it
-knows what that subscriber should get and which topics are G2 for it. An `at`
-action limits its filter to a time window, counted from the subscriber's start;
-publications within 1.5 s of a window's bound may or may not be logged, since
-the subscriber's start is only known to about a second (it waits for the build).
-Output goes to `/tmp/cc-tp2-test/<scenario>/`.
-
-To test with loss on your machine (needs sudo, and affects all local traffic
-while it is on):
+The scenarios are run and checked by a small Go program in `scenario/` (its own
+module, standard library only, so nothing in `src/` or the delivery changes).
+From the repository root:
 
 ```sh
-sudo tc qdisc add dev lo root netem loss 10%
-test/run_scenario.sh loss g2-loss
-sudo tc qdisc del dev lo root
+go -C test run ./scenario all
+go -C test run ./scenario fan-out independence
+go -C test test ./...        # the checker's own tests
 ```
+
+For each scenario it deletes `bin/`, starts every role at the same time through
+`run.sh` from another folder, and waits for them to finish. Then it checks that
+the code was built only once, that everyone exited with 0, that the brokers and
+the subscribers did not exit before their duration, and compares each
+subscriber's log with the publisher's: nothing missing, nothing it did not
+subscribe to, no G2 duplicates, and every line in the format of the brief. It
+reads each subscriber's filters from its config, so it knows what that
+subscriber should get and which topics are G2 for it. An `at` action limits its
+filter to a time window, counted from the subscriber's start; publications
+within 1.5 s of a window's bound may or may not be logged, since the
+subscriber's start is only known to about a second (it waits for the build).
+Output goes to `/tmp/cc-tp2-test/<scenario>/` (`-out` to change it). Only one
+run at a time: two runs share the ports, `bin/` and the output folder.
+
+## Output
+
+For each scenario: the load (each flow's topic, qos, count and rate), the
+network (brokers, subscribers, loss on `lo`), each role's exit code and run
+time next to its configured duration, and for each subscriber its filters and
+`at` actions, then one row per topic:
+
+```
+topic                       qos  expected  received  missing  dups   p50   p95     max
+north/station7/humidity      G2        75        75        0     0  1 ms  3 ms    9 ms
+north/station7/temperature   G1       150       150        0     4  1 ms  3 ms  212 ms
+all                                   225       225        0     4  1 ms  3 ms  212 ms
+last delivery 14 ms after the last publication
+```
+
+`expected` is what its filters ask for, `received` how many of those it
+logged, `dups` the extra lines (allowed in G1, a FAIL in G2), and p50, p95 and
+max the time from publication to its first logged copy. "Last delivery" is how
+long after the last publication everything expected had arrived (left out when
+something is missing). Then the lines it should not have logged, and every
+FAIL with its reason.
+
+At the end, one row per scenario (and loss rate) with the same totals, the
+publisher's run time and notes such as an evicted subscriber, followed by the
+reasons for every FAIL. The same data is saved in the output folder as
+`summary.txt`, `summary.csv` (one row per run) and `topics.csv` (one row per
+topic of each subscriber of each run), times in ms, ready for tables and charts
+in the report.
+
+## Packet loss
+
+`-loss` runs each scenario at each loss rate on `lo` and prints one table: per
+subscriber and rate, whether it passed, expected, missing, G1 and G2
+duplicates, slowest delivery and the publisher's run time (one that reaches
+its full `drain` stopped before everything was ACKed), then the reason for
+each FAIL. A FAIL at some rate is where a mechanism breaks:
+
+```sh
+go -C test run ./scenario -loss 0,5,10,20,30,40,50 g2-loss
+```
+
+It needs sudo for `tc` (asked once at the start; a long sweep may ask again),
+refuses to start if `lo` already has netem, and removes the loss when it ends,
+also on Ctrl-C. Output goes to `/tmp/cc-tp2-test/loss-<rate>/`, the table to
+`summary.txt`. Loss on `lo` hits every hop and the TCP sessions at the same
+rate; in CORE the loss is on one link.
+
+If it says netem is not available after a kernel upgrade, the running kernel
+has lost its modules: reboot, or load `sch_netem.ko` from the old kernel
+package in `/var/cache/pacman/pkg/`.
 
 `overlapping-filters` and `independence` expect no loss: with loss, G1
 duplicates and slower deliveries are normal.
 
 ## Running in CORE
 
-Use the same configs. Open a shell on broker1, pub1 and each subscriber, run
-`mkdir -p /tmp/tp2` on each, and start them at about the same time:
+Use the same configs. Open a shell on each broker, pub1 and each subscriber,
+run `mkdir -p /tmp/tp2` on each, and start them at about the same time:
 
 ```sh
 ./run.sh broker     --id broker1 --config <repo>/test/scenarios/<scenario>/broker1.conf
@@ -74,21 +124,22 @@ Use the same configs. Open a shell on broker1, pub1 and each subscriber, run
 ./run.sh subscriber --id sub1    --config <repo>/test/scenarios/<scenario>/sub1.conf
 ```
 
-The subscriber addresses are in the first line of each config (sub1 on
-10.0.2.31, sub2 on 10.0.2.32, ...). For the freeze tests, use `kill -STOP <pid>`
-and `kill -CONT <pid>` on the frozen role (a subscriber, or broker2 for the
-broker freezes) from another shell. Packet loss is set on the L1 link, and
-captures are taken on L1 from r1.
+The node of each role is in the first line of its config (sub1 on 10.0.2.31,
+sub2 on 10.0.2.32, ...). For the freeze tests, use `kill -STOP <pid>` and
+`kill -CONT <pid>` on the frozen role (a subscriber, or broker2 for the broker
+freezes) from another shell. Packet loss is set on the L1 link, and captures
+are taken on L1 from r1.
 
-When it ends, check each subscriber's log, passing its filters and its G2 topics:
+When it ends, check each subscriber's log, passing its filters and its G2
+topics, with absolute paths:
 
 ```sh
-test/check_logs.sh --filter 'north/*' --g2 north/station7/humidity /tmp/tp2/pub1.log /tmp/tp2/sub2.log
+go -C test run ./scenario check -filter 'north/*' -g2 north/station7/humidity /tmp/tp2/pub1.log /tmp/tp2/sub2.log
 ```
 
-For a filter a subscriber held only part of the time (an `at` action), pass
-`--window <filter> <from_ms> <until_ms>` instead of `--filter`, with `-` for an
-open bound, and `--edge <ms>` for how close to a bound a publication may go
-either way. For a subscriber that was evicted, also pass `--cutoff <ms>`: the time of the
-SIGSTOP in milliseconds plus `evict_after` plus one second. Run
-`test/check_logs.sh` with no arguments to see all the options.
+For a filter held only part of the time (an `at` action), pass
+`-window <filter>,<from_ms>,<until_ms>` instead of `-filter`, with `-` for an
+open bound, and `-edge <ms>` for how close to a bound a publication may go
+either way. For a subscriber that was evicted, also pass `-cutoff <ms>`: the
+time of the SIGSTOP in milliseconds plus `evict_after` plus one second.
+`go -C test run ./scenario check -h` lists every option.

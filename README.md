@@ -20,6 +20,13 @@ go vet ./...
 go test ./...
 ```
 
+End-to-end scenarios on loopback, with and without packet loss, are in
+`test/` (see `test/README.md`):
+
+```sh
+go -C test run ./scenario all
+```
+
 Fuzz the decoders (one target per run; a failing input is saved under
 `testdata/fuzz/` and runs with every `go test` from then on, so commit it):
 
