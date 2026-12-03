@@ -320,8 +320,8 @@ func TestParseWindow(t *testing.T) {
 }
 
 func TestLoopbackConfig(t *testing.T) {
-	got := string(loopbackConfig([]byte("broker_control = 10.0.3.20:7310\nlog = /tmp/tp2/sub1.log\n"), "/tmp/out"))
-	want := "broker_control = 127.0.0.1:7310\nlog = /tmp/out/sub1.log\n"
+	got := string(loopbackConfig([]byte("broker_control = 10.0.3.20:7310\nlog = /tmp/tp2/sub1.log\n"), "/tmp/out", "127.0.3.1"))
+	want := "broker_control = 127.0.3.1:7310\nlog = /tmp/out/sub1.log\n"
 	if got != want {
 		t.Errorf("loopbackConfig = %q, want %q", got, want)
 	}

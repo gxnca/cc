@@ -26,11 +26,13 @@ func run(arguments []string) int {
 	}
 	flags := flag.NewFlagSet("scenario", flag.ContinueOnError)
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "usage: go -C test run ./scenario [-out DIR] [-loss RATES] all | <scenario>...")
+		fmt.Fprintln(flags.Output(), "usage: go -C test run ./scenario [-v] [-out DIR] [-parallel N] [-loss RATES] all | <scenario>...")
 		fmt.Fprintln(flags.Output(), "       go -C test run ./scenario check -h")
 		flags.PrintDefaults()
 	}
 	outRoot := flags.String("out", "/tmp/cc-tp2-test", "folder for each run's configs, logs, stderr and checks")
+	parallel := flags.Int("parallel", 0, "how many scenarios run at the same time; 0 runs them all at once, 1 one after another (for latency numbers to report)")
+	verbose := flags.Bool("v", false, "also print each run's details (roles, per-topic table) as it ends; they are always saved in its folder as details.txt")
 	lossRates := flags.String("loss", "", "comma-separated packet loss rates in % to run each scenario at on lo (needs sudo), e.g. 0,5,10,20")
 	if err := flags.Parse(arguments); err != nil {
 		return 2
@@ -58,23 +60,23 @@ func run(arguments []string) int {
 	}
 	defer lock.Close()
 	if *lossRates != "" {
-		return runSweep(repo, *outRoot, strings.Split(*lossRates, ","), scenarios, os.Stdout)
+		return runSweep(repo, *outRoot, strings.Split(*lossRates, ","), scenarios, *parallel, *verbose, os.Stdout)
 	}
 
-	status := 0
 	loss := lossOnLoopback()
+	tracker := newProgress(os.Stdout, len(scenarios), scenarios, *verbose)
+	results, err := runScenarios(repo, *outRoot, scenarios, *parallel, tracker.finished(loss))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	status := 0
 	var records []runRecord
-	for _, name := range scenarios {
-		result, err := runScenario(repo, *outRoot, name, os.Stdout)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 2
-		}
-		if !result.passed {
+	for index, name := range scenarios {
+		if !results[index].passed {
 			status = 1
 		}
-		records = append(records, runRecord{loss: loss, scenario: name, result: result})
-		fmt.Println()
+		records = append(records, runRecord{loss: loss, scenario: name, result: results[index]})
 	}
 	if err := writeSummary(*outRoot, records, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)

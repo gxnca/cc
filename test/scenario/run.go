@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -50,6 +52,8 @@ const watchdogGrace = 60 * time.Second
 type scenarioResult struct {
 	passed          bool
 	skipped         bool
+	wallTime        time.Duration
+	detailsPath     string
 	failures        []string
 	subscribers     []string
 	checks          map[string]report
@@ -98,7 +102,7 @@ func rolesOf(scenarioDir string) (brokers, publishers, subscribers []string, err
 }
 
 // runScenario runs one scenario on loopback the way the test bench does and checks every subscriber's log.
-func runScenario(repo, outRoot, name string, output io.Writer) (scenarioResult, error) {
+func runScenario(repo, outRoot, name, address string, output io.Writer) (scenarioResult, error) {
 	scenarioDir := filepath.Join(repo, "test", "scenarios", name)
 	settings, err := readScenarioSettings(filepath.Join(scenarioDir, "scenario.env"))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -117,12 +121,6 @@ func runScenario(repo, outRoot, name string, output io.Writer) (scenarioResult, 
 	}
 
 	outDir := filepath.Join(outRoot, name)
-	if err := os.RemoveAll(outDir); err != nil {
-		return scenarioResult{}, err
-	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return scenarioResult{}, err
-	}
 	fmt.Fprintf(output, "=== %s: %s\n", name, settings.description)
 	if loss := lossOnLoopback(); loss != "0" && settings.expectsNoLoss() {
 		fmt.Fprintf(output, "SKIP %s   (its checks expect no loss, and lo has %s%%)\n", name, loss)
@@ -135,7 +133,7 @@ func runScenario(repo, outRoot, name string, output io.Writer) (scenarioResult, 
 		if err != nil {
 			return scenarioResult{}, err
 		}
-		rewritten := loopbackConfig(original, outDir)
+		rewritten := loopbackConfig(original, outDir, address)
 		if err := os.WriteFile(filepath.Join(outDir, role+".conf"), rewritten, 0o644); err != nil {
 			return scenarioResult{}, err
 		}
@@ -153,10 +151,8 @@ func runScenario(repo, outRoot, name string, output io.Writer) (scenarioResult, 
 		longestMs = max(longestMs, configs[role].durationMs)
 	}
 
-	// Like the test bench: no binary yet, every role at the same time, from another folder.
-	if err := os.RemoveAll(filepath.Join(repo, "bin")); err != nil {
-		return scenarioResult{}, err
-	}
+	// Like the test bench: the delivered files with no binary yet, every role at the same time, from another folder.
+	runDir := deliveryDir(outDir)
 	commands := make(map[string]*exec.Cmd, len(roles))
 	startedAt := make(map[string]time.Time, len(roles))
 	for _, role := range roles {
@@ -165,7 +161,7 @@ func runScenario(repo, outRoot, name string, output io.Writer) (scenarioResult, 
 			return scenarioResult{}, err
 		}
 		defer stderrFile.Close()
-		command := exec.Command(filepath.Join(repo, "run.sh"), roleKind(role), "--id", role, "--config", filepath.Join(outDir, role+".conf"))
+		command := exec.Command(filepath.Join(runDir, "run.sh"), roleKind(role), "--id", role, "--config", filepath.Join(outDir, role+".conf"))
 		command.Dir = outDir
 		command.Stdout = stderrFile
 		command.Stderr = stderrFile
@@ -239,7 +235,7 @@ func runScenario(repo, outRoot, name string, output io.Writer) (scenarioResult, 
 		fail("%s never logged %d lines, so %s was never stopped", settings.freezeTrigger, settings.freezeAfterLines, settings.freezeRole)
 	}
 
-	binaryInfo, err := os.Stat(filepath.Join(repo, "bin", "cc"))
+	binaryInfo, err := os.Stat(filepath.Join(runDir, "bin", "cc"))
 	if err != nil {
 		fail("no binary after the run: %v", err)
 		return finish(result, name, outDir, output), nil
@@ -302,6 +298,84 @@ func finish(result scenarioResult, name, outDir string, output io.Writer) scenar
 	}
 	fmt.Fprintf(output, "%s %s   (logs and stderr in %s)\n", verdict, name, outDir)
 	return result
+}
+
+// deliveryDir is where a scenario's copy of run.sh and src/ is.
+func deliveryDir(outDir string) string {
+	return filepath.Join(outDir, "delivery")
+}
+
+// prepareOutDir empties a scenario's output folder and copies run.sh and src/ into it.
+func prepareOutDir(repo, outDir string) error {
+	if err := os.RemoveAll(outDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return err
+	}
+	_, err := copyDelivery(repo, deliveryDir(outDir))
+	return err
+}
+
+// copyDelivery copies run.sh and src/ to runDir, so each scenario builds and runs its own copy, as the bench runs the delivered archive.
+func copyDelivery(repo, runDir string) (string, error) {
+	if err := os.CopyFS(filepath.Join(runDir, "src"), os.DirFS(filepath.Join(repo, "src"))); err != nil {
+		return "", err
+	}
+	script, err := os.ReadFile(filepath.Join(repo, "run.sh"))
+	if err != nil {
+		return "", err
+	}
+	return runDir, os.WriteFile(filepath.Join(runDir, "run.sh"), script, 0o755)
+}
+
+// runScenarios runs scenarios at most parallel at a time (0 for all at once), each on its own loopback address, saves each one's details in its folder and hands them to finished, whole, as it ends.
+func runScenarios(repo, outRoot string, names []string, parallel int, finished func(name string, result scenarioResult, details []byte)) ([]scenarioResult, error) {
+	if len(names) > 254 {
+		return nil, fmt.Errorf("%d scenarios, but there are only 254 loopback addresses 127.0.N.1 to give them", len(names))
+	}
+	if parallel <= 0 || parallel > len(names) {
+		parallel = len(names)
+	}
+	// Every copy is written before any role starts: a fork while this process holds run.sh open for writing makes its exec fail with "text file busy".
+	for _, name := range names {
+		if _, err := os.Stat(filepath.Join(repo, "test", "scenarios", name, "scenario.env")); err != nil {
+			return nil, fmt.Errorf("unknown scenario: %s", name)
+		}
+		if err := prepareOutDir(repo, filepath.Join(outRoot, name)); err != nil {
+			return nil, err
+		}
+	}
+	results := make([]scenarioResult, len(names))
+	failures := make([]error, len(names))
+	slots := make(chan struct{}, parallel)
+	var reporting sync.Mutex
+	var running sync.WaitGroup
+	for index, name := range names {
+		running.Add(1)
+		go func() {
+			defer running.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			var details bytes.Buffer
+			startedAt := time.Now()
+			results[index], failures[index] = runScenario(repo, outRoot, name, fmt.Sprintf("127.0.%d.1", index+1), &details)
+			if failures[index] != nil {
+				return
+			}
+			results[index].wallTime = time.Since(startedAt)
+			results[index].detailsPath = filepath.Join(outRoot, name, "details.txt")
+			if err := os.WriteFile(results[index].detailsPath, details.Bytes(), 0o644); err != nil {
+				failures[index] = err
+				return
+			}
+			reporting.Lock()
+			defer reporting.Unlock()
+			finished(name, results[index], details.Bytes())
+		}()
+	}
+	running.Wait()
+	return results, errors.Join(failures...)
 }
 
 // exitCode is the role's exit status, or 128 + the signal that killed it, as a shell reports it.

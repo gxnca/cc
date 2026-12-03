@@ -77,7 +77,7 @@ func requireNetem(rates []string) error {
 }
 
 // runSweep runs each scenario at each loss rate on lo; it returns 1 only if a rate could not be set, since a FAIL at high loss is a result.
-func runSweep(repo, outRoot string, rates, scenarios []string, output io.Writer) int {
+func runSweep(repo, outRoot string, rates, scenarios []string, parallel int, verbose bool, output io.Writer) int {
 	if err := requireNetem(rates); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -93,9 +93,10 @@ func runSweep(repo, outRoot string, rates, scenarios []string, output io.Writer)
 
 	var records []runRecord
 	status := 0
+	tracker := newProgress(output, len(rates)*len(scenarios), scenarios, verbose)
 	for _, rate := range rates {
 		if err := setLoss(rate); err != nil {
-			fmt.Fprintf(os.Stderr, "could not set %s%% loss on lo, so the sweep stopped here\n", rate)
+			tracker.note("could not set %s%% loss on lo, so the sweep stopped here", rate)
 			status = 1
 			break
 		}
@@ -104,23 +105,15 @@ func runSweep(repo, outRoot string, rates, scenarios []string, output io.Writer)
 			fmt.Fprintln(os.Stderr, err)
 			return 2
 		}
-		for _, name := range scenarios {
-			details, err := os.Create(filepath.Join(rateDir, name+".txt"))
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				return 2
-			}
-			result, err := runScenario(repo, rateDir, name, details)
-			details.Close()
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				return 2
-			}
-			fmt.Fprintf(output, "%s%% %s: %s (details in %s)\n", rate, name, verdictOf(result), details.Name())
-			records = append(records, runRecord{loss: rate, scenario: name, result: result})
+		results, err := runScenarios(repo, rateDir, scenarios, parallel, tracker.finished(rate))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		for index, name := range scenarios {
+			records = append(records, runRecord{loss: rate, scenario: name, result: results[index]})
 		}
 	}
-	fmt.Fprintln(output)
 	if err := writeSummary(outRoot, records, output); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2

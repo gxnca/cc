@@ -57,9 +57,9 @@ func (settings scenarioSettings) expectsNoLoss() bool {
 	return settings.noDuplicates || settings.maxDelayMs != 0
 }
 
-// loopbackConfig rewrites a scenario config for a local run: CORE addresses become 127.0.0.1 and logs go to outDir.
-func loopbackConfig(config []byte, outDir string) []byte {
-	rewritten := coreAddress.ReplaceAll(config, []byte("127.0.0.1"))
+// loopbackConfig rewrites a scenario config for a local run: CORE addresses become address and logs go to outDir.
+func loopbackConfig(config []byte, outDir, address string) []byte {
+	rewritten := coreAddress.ReplaceAll(config, []byte(address))
 	return []byte(strings.ReplaceAll(string(rewritten), "/tmp/tp2/", outDir+"/"))
 }
 

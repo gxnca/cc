@@ -57,7 +57,42 @@ func totalsOf(result scenarioResult) runTotals {
 	return totals
 }
 
-// writeSummary prints one row per run and every FAIL reason, and saves them as summary.txt, summary.csv and topics.csv in outRoot.
+// progress prints the PROGRESS section: one numbered line per finished run, and its details too when verbose.
+type progress struct {
+	output        io.Writer
+	total         int
+	done          int
+	scenarioWidth int
+	verbose       bool
+}
+
+func newProgress(output io.Writer, total int, scenarios []string, verbose bool) *progress {
+	tracker := &progress{output: output, total: total, verbose: verbose}
+	for _, name := range scenarios {
+		tracker.scenarioWidth = max(tracker.scenarioWidth, len(name))
+	}
+	fmt.Fprintln(output, "PROGRESS")
+	return tracker
+}
+
+// finished returns the callback runScenarios calls as each run of a round at loss ends.
+func (tracker *progress) finished(loss string) func(name string, result scenarioResult, details []byte) {
+	return func(name string, result scenarioResult, details []byte) {
+		tracker.done++
+		if tracker.verbose {
+			fmt.Fprintf(tracker.output, "\n%s\n", details)
+		}
+		fmt.Fprintf(tracker.output, "  [%*d/%d]  %4s  %-*s  %s  %6.1f s\n", len(strconv.Itoa(tracker.total)), tracker.done, tracker.total,
+			loss+"%", tracker.scenarioWidth, name, verdictOf(result), result.wallTime.Seconds())
+	}
+}
+
+// note prints a line about the run as a whole in the PROGRESS section, such as a loss rate that could not be set.
+func (tracker *progress) note(format string, arguments ...any) {
+	fmt.Fprintf(tracker.output, "  "+format+"\n", arguments...)
+}
+
+// writeSummary prints the RESULTS table, the FAILURES grouped by run and a closing count, and saves them as summary.txt, with summary.csv and topics.csv, in outRoot.
 func writeSummary(outRoot string, records []runRecord, output io.Writer) error {
 	summaryText, err := os.Create(filepath.Join(outRoot, "summary.txt"))
 	if err != nil {
@@ -65,32 +100,58 @@ func writeSummary(outRoot string, records []runRecord, output io.Writer) error {
 	}
 	defer summaryText.Close()
 	both := io.MultiWriter(output, summaryText)
+	fmt.Fprintln(output)
+	fmt.Fprintln(both, "RESULTS")
 
 	scenarioWidth := len("scenario")
 	for _, record := range records {
 		scenarioWidth = max(scenarioWidth, len(record.scenario))
 	}
 	table := tabwriter.NewWriter(both, 0, 0, 2, ' ', tabwriter.AlignRight)
-	fmt.Fprintf(table, "loss\t%-*s\tresult\tsubs\texpected\treceived\tmissing\tg1_dups\tg2_dups\tp50\tp95\tmax\tdrained\tpub_time\t  notes\n", scenarioWidth, "scenario")
+	fmt.Fprintf(table, "  loss\t%-*s\tresult\tsubs\texpected\treceived\tmissing\tg1_dups\tg2_dups\tp50\tp95\tmax\tdrained\tpub_time\t  notes\n", scenarioWidth, "scenario")
 	for _, record := range records {
 		totals := totalsOf(record.result)
-		fmt.Fprintf(table, "%s%%\t%-*s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%.1f s\t  %s\n", record.loss, scenarioWidth, record.scenario,
+		fmt.Fprintf(table, "  %s%%\t%-*s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%.1f s\t  %s\n", record.loss, scenarioWidth, record.scenario,
 			verdictOf(record.result), totals.subscribers, totals.expected, totals.received, totals.missing, totals.g1Duplicates,
 			totals.g2Duplicates, formatMs(percentileMs(totals.delaysMs, 50)), formatMs(percentileMs(totals.delaysMs, 95)),
 			formatMs(percentileMs(totals.delaysMs, 100)), formatMs(totals.drainedMs), float64(record.result.publisherTimeMs)/1000,
 			strings.Join(totals.notes, ", "))
 	}
 	table.Flush()
+	writeFailures(both, records, scenarioWidth)
+
+	counts := map[string]int{}
 	for _, record := range records {
-		for _, failure := range record.result.failures {
-			fmt.Fprintf(both, "%s%% %s: %s\n", record.loss, record.scenario, failure)
-		}
+		counts[verdictOf(record.result)]++
 	}
+	fmt.Fprintf(both, "\n%d runs: %d passed, %d failed, %d skipped. Tables in %s (summary.txt, summary.csv, topics.csv)\n",
+		len(records), counts["PASS"], counts["FAIL"], counts["SKIP"], outRoot)
 
 	if err := writeSummaryCSV(filepath.Join(outRoot, "summary.csv"), records); err != nil {
 		return err
 	}
 	return writeTopicsCSV(filepath.Join(outRoot, "topics.csv"), records)
+}
+
+// writeFailures prints the FAILURES section: each failed run with where its details are, then its reasons.
+func writeFailures(output io.Writer, records []runRecord, scenarioWidth int) {
+	var failed []runRecord
+	for _, record := range records {
+		if len(record.result.failures) > 0 {
+			failed = append(failed, record)
+		}
+	}
+	if len(failed) == 0 {
+		fmt.Fprintln(output, "\nFAILURES: none")
+		return
+	}
+	fmt.Fprintf(output, "\nFAILURES: %d run(s)\n", len(failed))
+	for _, record := range failed {
+		fmt.Fprintf(output, "  %4s  %-*s  details in %s\n", record.loss+"%", scenarioWidth, record.scenario, record.result.detailsPath)
+		for _, failure := range record.result.failures {
+			fmt.Fprintf(output, "          %s\n", failure)
+		}
+	}
 }
 
 func verdictOf(result scenarioResult) string {
