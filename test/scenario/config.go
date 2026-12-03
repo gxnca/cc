@@ -41,6 +41,7 @@ type roleConfig struct {
 // scenarioSettings holds a scenario.env: what to freeze and which stricter checks to run.
 type scenarioSettings struct {
 	description      string
+	phase            int
 	freezeRole       string
 	freezeTrigger    string
 	freezeAfterLines int
@@ -50,6 +51,11 @@ type scenarioSettings struct {
 }
 
 var coreAddress = regexp.MustCompile(`10\.[0-9]+\.[0-9]+\.[0-9]+`)
+
+// expectsNoLoss reports whether the scenario's checks only hold without packet loss, where G1 duplicates and slow deliveries are normal.
+func (settings scenarioSettings) expectsNoLoss() bool {
+	return settings.noDuplicates || settings.maxDelayMs != 0
+}
 
 // loopbackConfig rewrites a scenario config for a local run: CORE addresses become 127.0.0.1 and logs go to outDir.
 func loopbackConfig(config []byte, outDir string) []byte {
@@ -146,7 +152,7 @@ func atoiOrZero(text string) int {
 	return value
 }
 
-// readScenarioSettings reads a scenario.env of KEY="value" lines; freeze_role defaults to sub1, freeze_trigger to freeze_role.
+// readScenarioSettings reads a scenario.env of KEY="value" lines; phase is required, freeze_role defaults to sub1 and freeze_trigger to freeze_role.
 func readScenarioSettings(path string) (scenarioSettings, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -165,6 +171,8 @@ func readScenarioSettings(path string) (scenarioSettings, error) {
 		switch key {
 		case "description":
 			settings.description = value
+		case "phase":
+			settings.phase, err = strconv.Atoi(value)
 		case "freeze_role":
 			settings.freezeRole = value
 		case "freeze_trigger":
@@ -183,6 +191,9 @@ func readScenarioSettings(path string) (scenarioSettings, error) {
 		if err != nil {
 			return scenarioSettings{}, fmt.Errorf("%s line %d: %w", path, number+1, err)
 		}
+	}
+	if settings.phase == 0 {
+		return scenarioSettings{}, fmt.Errorf("%s has no phase", path)
 	}
 	if settings.freezeTrigger == "" {
 		settings.freezeTrigger = settings.freezeRole

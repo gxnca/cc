@@ -2,7 +2,8 @@
 
 Each folder in `scenarios/` is one test run: the configs for the brokers, pub1
 and one or more subscribers (with the CORE addresses), and a `scenario.env`
-with a short description and, for some, a role to freeze or extra checks. A
+with a short description, the phase it tests (`phase`, 1 to 4: `all` runs every
+folder in phase order) and, for some, a role to freeze or extra checks. A
 frozen role (`freeze_role`) is stopped once `freeze_trigger`'s log (by default
 its own) has `freeze_after_lines` lines; a broker writes no log, so freezing
 one names another role as the trigger.
@@ -56,8 +57,9 @@ subscriber should get and which topics are G2 for it. An `at` action limits its
 filter to a time window, counted from the subscriber's start; publications
 within 1.5 s of a window's bound may or may not be logged, since the
 subscriber's start is only known to about a second (it waits for the build).
-Output goes to `/tmp/cc-tp2-test/<scenario>/` (`-out` to change it). Only one
-run at a time: two runs share the ports, `bin/` and the output folder.
+Output goes to `/tmp/cc-tp2-test/<scenario>/` (`-out` to change it). A second
+run refuses to start while one is going, since they would share the ports,
+`bin/` and the output folder.
 
 ## Output
 
@@ -110,8 +112,9 @@ If it says netem is not available after a kernel upgrade, the running kernel
 has lost its modules: reboot, or load `sch_netem.ko` from the old kernel
 package in `/var/cache/pacman/pkg/`.
 
-`overlapping-filters` and `independence` expect no loss: with loss, G1
-duplicates and slower deliveries are normal.
+A scenario with `no_duplicates` or `max_delay_ms` (`overlapping-filters`,
+`independence`) only holds without loss, where G1 duplicates and slow
+deliveries are normal, so with loss on `lo` it is reported as SKIP.
 
 ## Running in CORE
 

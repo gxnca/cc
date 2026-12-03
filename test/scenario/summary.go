@@ -35,6 +35,9 @@ func totalsOf(result scenarioResult) runTotals {
 	totals := runTotals{subscribers: len(result.subscribers), drainedMs: -1}
 	for _, subscriber := range result.subscribers {
 		check, checked := result.checks[subscriber]
+		if result.skipped {
+			continue
+		}
 		if !checked {
 			totals.notes = append(totals.notes, subscriber+" not checked")
 			continue
@@ -91,6 +94,9 @@ func writeSummary(outRoot string, records []runRecord, output io.Writer) error {
 }
 
 func verdictOf(result scenarioResult) string {
+	if result.skipped {
+		return "SKIP"
+	}
 	if result.passed {
 		return "PASS"
 	}

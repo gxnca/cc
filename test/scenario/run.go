@@ -14,12 +14,32 @@ import (
 	"time"
 )
 
-// allScenarios is the order "all" runs them in: phases 1 and 2, phase 3, phase 4.
-var allScenarios = []string{
-	"first-publication", "burst", "loss", "short-freeze", "long-freeze",
-	"fan-out", "overlapping-filters", "independence", "g2-loss",
-	"multi-broker-line", "multi-broker-burst", "multi-broker-freeze", "multi-broker-late-join",
-	"multi-broker-unsubscribe", "multi-broker-mid-run", "broker-short-freeze", "broker-long-freeze",
+// listScenarios returns every folder in test/scenarios, by phase and then by name.
+func listScenarios(repo string) ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(repo, "test", "scenarios"))
+	if err != nil {
+		return nil, err
+	}
+	phases := make(map[string]int)
+	var names []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		settings, err := readScenarioSettings(filepath.Join(repo, "test", "scenarios", entry.Name(), "scenario.env"))
+		if err != nil {
+			return nil, err
+		}
+		phases[entry.Name()] = settings.phase
+		names = append(names, entry.Name())
+	}
+	slices.SortFunc(names, func(first, second string) int {
+		if phases[first] != phases[second] {
+			return phases[first] - phases[second]
+		}
+		return strings.Compare(first, second)
+	})
+	return names, nil
 }
 
 const freezeGiveUp = 60 * time.Second
@@ -29,6 +49,7 @@ const watchdogGrace = 60 * time.Second
 
 type scenarioResult struct {
 	passed          bool
+	skipped         bool
 	failures        []string
 	subscribers     []string
 	checks          map[string]report
@@ -103,6 +124,10 @@ func runScenario(repo, outRoot, name string, output io.Writer) (scenarioResult, 
 		return scenarioResult{}, err
 	}
 	fmt.Fprintf(output, "=== %s: %s\n", name, settings.description)
+	if loss := lossOnLoopback(); loss != "0" && settings.expectsNoLoss() {
+		fmt.Fprintf(output, "SKIP %s   (its checks expect no loss, and lo has %s%%)\n", name, loss)
+		return scenarioResult{passed: true, skipped: true, subscribers: subscribers, checks: map[string]report{}}, nil
+	}
 
 	configs := make(map[string]roleConfig, len(roles))
 	for _, role := range roles {

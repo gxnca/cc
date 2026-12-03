@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 func main() {
@@ -39,14 +40,23 @@ func run(arguments []string) int {
 		flags.Usage()
 		return 2
 	}
-	if scenarios[0] == "all" {
-		scenarios = allScenarios
-	}
 	repo, err := findRepo()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
+	if scenarios[0] == "all" {
+		if scenarios, err = listScenarios(repo); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+	}
+	lock, err := lockRuns(runLockPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	defer lock.Close()
 	if *lossRates != "" {
 		return runSweep(repo, *outRoot, strings.Split(*lossRates, ","), scenarios, os.Stdout)
 	}
@@ -91,6 +101,22 @@ func findRepo() (string, error) {
 		}
 		folder = parent
 	}
+}
+
+// runLockPath is held by the run in progress, since two runs share the ports, bin/ and the output folder.
+const runLockPath = "/tmp/cc-tp2-scenario.lock"
+
+// lockRuns takes the run lock or fails if another run holds it; the kernel releases it when the process ends, however it ends.
+func lockRuns(path string) (*os.File, error) {
+	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		return nil, fmt.Errorf("another scenario run is going (it holds %s); wait for it to end", path)
+	}
+	return lock, nil
 }
 
 // repeated collects a flag given several times.
