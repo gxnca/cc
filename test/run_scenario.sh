@@ -13,11 +13,15 @@ scenarios_dir="$repo/test/scenarios"
 out_root="${CC_TEST_OUT:-/tmp/cc-tp2-test}"
 all_scenarios=(
 	first-publication burst loss short-freeze long-freeze fan-out overlapping-filters independence g2-loss
-	multi-broker-line multi-broker-burst multi-broker-freeze multi-broker-late-join multi-broker-unsubscribe
+	multi-broker-line multi-broker-burst multi-broker-freeze multi-broker-late-join multi-broker-unsubscribe multi-broker-mid-run
 	broker-short-freeze broker-long-freeze
 )
 
 now_ms() { date +%s%3N; }
+
+# A role waiting for the build polls every second, so a subscriber starts up to ~1 s after bin/cc is written;
+# publications this close to an at action may or may not be logged.
+at_edge_ms=1500
 
 # seconds_ms FILE KEY: reads a key in seconds from a config and prints it in ms
 seconds_ms() {
@@ -36,15 +40,26 @@ role_kind() {
 	esac
 }
 
-# subscription_args SUB_CONF PUB_CONF: the --filter and --g2 options for check_logs.sh, one per line.
-# A topic is G2 when the flow is qos=2 and so is the strongest filter of the subscriber that matches it.
-# Scenarios time their at actions before publishing starts, so an at subscribe counts as a filter from the
-# start and an at unsubscribe as one never held; at entries are applied in file order.
+# subscription_args SUB_CONF PUB_CONF START_MS: the --window, --edge and --g2 options for check_logs.sh, one per
+# line. START_MS is when the subscriber process started, which at counts from; a subscribe key holds from the
+# start, an at subscribe opens a window and an at unsubscribe closes it, so a scenario lists each filter's at
+# entries in time order. A topic is G2 when the flow is qos=2 and so is the strongest filter of the subscriber
+# that ever matches it, so a scenario never lowers the qos a topic is held with.
 subscription_args() {
-	awk '
+	awk -v start_ms="$3" -v edge_ms="$at_edge_ms" '
 		function matches(filter, topic) {
 			if (filter ~ /\/\*$/) return index(topic, substr(filter, 1, length(filter) - 1)) == 1
 			return filter == topic
+		}
+		function open_window(filter, from, qos) {
+			if (filter in openFrom) return
+			openFrom[filter] = from
+			if (qos > strongestQoS[filter]) strongestQoS[filter] = qos
+		}
+		function close_window(filter, until) {
+			if (!(filter in openFrom)) return
+			windows[++windowCount] = filter SUBSEP openFrom[filter] SUBSEP until
+			delete openFrom[filter]
 		}
 		{
 			equals = index($0, "=")
@@ -57,21 +72,24 @@ subscription_args() {
 			qos = 0
 			for (i = 2; i <= words; i++) if (word[i] ~ /^qos=/) qos = substr(word[i], 5) + 0
 		}
-		FILENAME == ARGV[1] && key == "subscribe" { filterQoS[word[1]] = qos }
-		FILENAME == ARGV[1] && key == "at" && word[2] ~ /^subscribe=/ {
-			sub(/^subscribe=/, "", word[2])
-			filterQoS[word[2]] = qos
-		}
-		FILENAME == ARGV[1] && key == "at" && word[2] ~ /^unsubscribe=/ {
-			sub(/^unsubscribe=/, "", word[2])
-			delete filterQoS[word[2]]
+		FILENAME == ARGV[1] && key == "subscribe" { open_window(word[1], "-", qos) }
+		FILENAME == ARGV[1] && key == "at" {
+			at_ms = sprintf("%d", start_ms + word[1] * 1000)
+			action = word[2]
+			if (action ~ /^subscribe=/) open_window(substr(action, 11), at_ms, qos)
+			else if (action ~ /^unsubscribe=/) close_window(substr(action, 13), at_ms)
 		}
 		FILENAME == ARGV[2] && key == "publish" { flowQoS[word[1]] = qos }
 		END {
-			for (filter in filterQoS) { print "--filter"; print filter }
+			for (filter in openFrom) close_window(filter, "-")
+			for (i = 1; i <= windowCount; i++) {
+				split(windows[i], bounds, SUBSEP)
+				print "--window"; print bounds[1]; print bounds[2]; print bounds[3]
+			}
+			print "--edge"; print edge_ms
 			for (topic in flowQoS) {
 				strongest = 0
-				for (filter in filterQoS) if (matches(filter, topic) && filterQoS[filter] > strongest) strongest = filterQoS[filter]
+				for (filter in strongestQoS) if (matches(filter, topic) && strongestQoS[filter] > strongest) strongest = strongestQoS[filter]
 				if (strongest == 2 && flowQoS[topic] == 2) { print "--g2"; print topic }
 			}
 		}
@@ -200,9 +218,10 @@ run_one() {
 		failures+=("$freeze_trigger never logged $freeze_after_lines lines, so $freeze_role was never stopped")
 	fi
 
-	local subscriber check_args check_status
+	local subscriber check_args check_status built_ms
+	built_ms=$(date -r "$repo/bin/cc" +%s%3N)
 	for subscriber in "${subscribers[@]}"; do
-		mapfile -t check_args < <(subscription_args "$out/$subscriber.conf" "$out/pub1.conf")
+		mapfile -t check_args < <(subscription_args "$out/$subscriber.conf" "$out/pub1.conf" "$built_ms")
 		[ -z "$no_duplicates" ] || check_args+=(--no-duplicates)
 		if [ -n "$freeze_seconds" ] && [ "$subscriber" = "$freeze_role" ]; then
 			if [ -f "$out/freeze_start_ms" ] && [ $((freeze_seconds * 1000)) -gt "$evict_after_ms" ]; then

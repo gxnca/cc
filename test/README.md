@@ -29,6 +29,7 @@ Phase 4 (Multi-broker federation):
 - `multi-broker-freeze`: sub1 on broker3 is frozen for 3 s; recovers without eviction and receives everything while sub2 on broker2 keeps receiving uninterrupted
 - `multi-broker-late-join`: dynamic subscription added during execution (`at`) on broker3 propagates upstream across the 3 brokers before publications begin
 - `multi-broker-unsubscribe`: before publishing starts, sub1 on broker3 cancels `north/*` (`at`) while sub2 on broker2 keeps it, and sub3 on broker2 cancels `south/*` while sub1 keeps it (sub3 keeps only `east/*`, so no other filter hides a lost route); each keeps getting exactly what it still holds
+- `multi-broker-mid-run`: while pub1 on broker1 publishes, sub1 on broker3 (2 hops away) subscribes to `south/station2/pressure` (`at` 9 s) and cancels `north/*` (`at` 11 s), which sub2 on broker2 keeps; each gets a filter's publications only while it holds it
 - `broker-short-freeze`: broker2, in the middle of the line, is stopped for 3 s (less than evict_after); sub1 on broker3 and sub2 on broker2 lose nothing
 - `broker-long-freeze`: the same for 7 s (more than evict_after); a neighbour is never evicted, so they still lose nothing
 
@@ -44,7 +45,10 @@ from another folder, and waits for them to finish. Then it checks that the code
 was built only once, that everyone exited with 0, that the broker and the
 subscribers did not exit before their duration, and runs `check_logs.sh` for
 each subscriber. It reads each subscriber's filters from its config, so it
-knows what that subscriber should get and which topics are G2 for it.
+knows what that subscriber should get and which topics are G2 for it. An `at`
+action limits its filter to a time window, counted from the subscriber's start;
+publications within 1.5 s of a window's bound may or may not be logged, since
+the subscriber's start is only known to about a second (it waits for the build).
 Output goes to `/tmp/cc-tp2-test/<scenario>/`.
 
 To test with loss on your machine (needs sudo, and affects all local traffic
@@ -82,6 +86,9 @@ When it ends, check each subscriber's log, passing its filters and its G2 topics
 test/check_logs.sh --filter 'north/*' --g2 north/station7/humidity /tmp/tp2/pub1.log /tmp/tp2/sub2.log
 ```
 
-For a subscriber that was evicted, also pass `--cutoff <ms>`: the time of the
+For a filter a subscriber held only part of the time (an `at` action), pass
+`--window <filter> <from_ms> <until_ms>` instead of `--filter`, with `-` for an
+open bound, and `--edge <ms>` for how close to a bound a publication may go
+either way. For a subscriber that was evicted, also pass `--cutoff <ms>`: the time of the
 SIGSTOP in milliseconds plus `evict_after` plus one second. Run
 `test/check_logs.sh` with no arguments to see all the options.
